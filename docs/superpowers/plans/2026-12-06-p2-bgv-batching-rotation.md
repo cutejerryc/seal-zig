@@ -410,10 +410,10 @@ for each coefficient c:
     y_i = (phase_i[c] * inv(Q/q_i mod q_i)) mod q_i          // base_convert_first_step
     v   = floor( Σ_i y_i / q_i + 0.5 )                       // f64，SEAL 使用 double
     dst = Σ_i y_i * ((Q/q_i) mod t) mod t                    // base_convert_row，u128 累加
-    dst = dst - v * (Q mod t) mod t                          // 修正到 [0,Q) 的代表
+    dst = dst - v * (Q mod t) mod t                          // 等价于 (x - v_x*Q) mod t
 ```
 - `Σ y_i/q_i` 用 `f64` 计算；对 P2 参数范围（cms ≤ 16，q_i < 2^61）与 SEAL 一致。若担心边界，测试中必须覆盖 `v` 接近整数的情况（构造 phase 使 CRT 值接近 Q 的一半）。
-- `phase` 是 inverse NTT 后的系数形态；`x` 是 `[0,Q)` 中的精确值。
+- `phase` 是 inverse NTT 后的系数形态；`x` 是 `[0,Q)` 中的精确 CRT 值。设 `v_x = floor(x/Q + 0.5)`，则 `dst = (x - v_x*Q) mod t`：`x < Q/2` 时返回 `x mod t`，`x >= Q/2` 时返回 `(x-Q) mod t`（边界 `x == Q/2` 归入后者）。这正是 BGV 解密需要的 centered 代表，**不是**任意 `x mod t`。
 
 **测试：**
 1. **序列化前置**：`Ciphertext.loadFromReader` 的 `correction_factor` 规则改为
@@ -422,7 +422,7 @@ for each coefficient c:
    - scheme `.bgv`：必须 `< t`，且 `t` 为素数或 `gcd(cf,t)==1`。
    先写失败测试：BGV cf=2 的 ct 可 load/save；cf=0、cf>=t、合数 t 下非互素拒绝；BFV cf=2 仍拒绝。
 2. 小参数（N=1024，q=`{40961, 65537}` 且都 ≡1 mod 2048；t=12289）验证 exact conversion：手动构造 `phase_i = lift(p)_i`，其中 `p[j]` 取 `0,1,t/2,t-1`，`lift` 规则为 `p >= (t+1)/2 ? p-t mod q_i : p`；`decryptModt` 必须返回原 `p`。
-3. 大 CRT 参考：用 `uint` 大整数在测试中重建 `[0,Q)` 的 CRT 代表 `x = Σ phase_i*M_i*inv_i mod Q`，再用 `uint.divModLimbs` 对 t 取余，与 `decryptModt` 对随机 limbs（确定性 LCG）一致。覆盖 cms=2 和 3，并包含 CRT 值接近 Q 的用例。
+3. 大 CRT 参考：用 `uint` 大整数在测试中重建 `[0,Q)` 的 CRT 代表 `x = Σ phase_i*M_i*inv_i mod Q`，再按 centered 规则取 `r = (x < Q/2) ? x : x - Q`，用 `uint.divModLimbs` 对 `r` 取余（负值先加 t），与 `decryptModt` 对随机 limbs（确定性 LCG）一致。覆盖 cms=2 和 3，并包含 `x` 略小于/等于/略大于 `Q/2` 的用例。
 4. `modTAndDivideQLastNtt` 与 KAT：加载 `p2_bgv_modswitch.json` 的 `ciphertext`（first level，cms=2，NTT）和 `switched`；构造 **first level** 的 `RnsTool`（只用 `{q0,q1}` 两个模数，t=65537）；逐 poly 调用，比较结果与 `switched` 的每个 limb（`Ciphertext.load` + `polyConst`）。
 5. 负向：input.base_size != cms、output.base_size != cms-1、ntt_tables.len != cms → `InvalidArgument`。
 
