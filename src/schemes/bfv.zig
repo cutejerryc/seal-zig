@@ -11,6 +11,7 @@ const errors = @import("../errors.zig");
 const limits = @import("../limits.zig");
 const context = @import("../context.zig");
 const ciphertext = @import("../ciphertext.zig");
+const plaintext = @import("../plaintext.zig");
 const keys = @import("../keys.zig");
 const ntt = @import("../core/ntt.zig");
 const views = @import("../core/views.zig");
@@ -362,6 +363,214 @@ pub fn relinearize(
     return current;
 }
 
+fn liftPlaintext(
+    allocator: std.mem.Allocator,
+    level: *const context.ContextData,
+    plain: *const plaintext.Plaintext,
+) errors.Error![]u64 {
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    const t = level.params.plain_modulus.value;
+    const threshold = level.plain_upper_half_threshold;
+    const out = try allocator.alloc(u64, cms * degree);
+    errdefer allocator.free(out);
+    @memset(out, 0);
+
+    for (0..cms) |i| {
+        const q = level.params.coeff_modulus[i].value;
+        const t_mod_q = t % q;
+        for (0..plain.coeff_count) |c| {
+            const m = plain.data[c];
+            var value = m % q;
+            if (m >= threshold) value = mod_arith.subMod(value, t_mod_q, q);
+            out[i * degree + c] = value;
+        }
+    }
+    return out;
+}
+
+fn plainAddSub(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    plain: *const plaintext.Plaintext,
+    subtract: bool,
+) errors.Error!ciphertext.Ciphertext {
+    const level = try validate(ctx, ct);
+    if (ct.is_ntt_form or plain.isNttForm()) return error.InvalidArgument;
+    if (plain.coeff_count > level.params.poly_modulus_degree) return error.InvalidArgument;
+
+    var result = try ct.clone(allocator);
+    errdefer result.deinit();
+
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    const t = level.params.plain_modulus.value;
+    if (t < 2) return error.InvalidArgument;
+    const q_mod_t = level.coeff_modulus_mod_plain_modulus;
+    const upper = level.plain_upper_half_threshold;
+
+    for (0..plain.coeff_count) |c| {
+        const m = plain.data[c];
+        const numerator = @as(u128, m) * @as(u128, q_mod_t) + @as(u128, upper);
+        const fix: u64 = @truncate(numerator / t);
+        for (0..cms) |i| {
+            const q = level.params.coeff_modulus[i].value;
+            const scaled = mod_arith.addMod(
+                mod_arith.multiplyMod(m % q, level.coeff_div_plain_modulus[i], q),
+                fix % q,
+                q,
+            );
+            const c0 = result.poly(0);
+            c0[i * degree + c] = if (subtract)
+                mod_arith.subMod(c0[i * degree + c], scaled, q)
+            else
+                mod_arith.addMod(c0[i * degree + c], scaled, q);
+        }
+    }
+    return result;
+}
+
+pub fn addPlain(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    plain: *const plaintext.Plaintext,
+) errors.Error!ciphertext.Ciphertext {
+    return plainAddSub(allocator, ctx, ct, plain, false);
+}
+
+pub fn subPlain(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    plain: *const plaintext.Plaintext,
+) errors.Error!ciphertext.Ciphertext {
+    return plainAddSub(allocator, ctx, ct, plain, true);
+}
+
+pub fn multiplyPlain(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    plain: *const plaintext.Plaintext,
+) errors.Error!ciphertext.Ciphertext {
+    const level = try validate(ctx, ct);
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+
+    const plain_ntt = plain.isNttForm();
+    if (plain_ntt) {
+        if (!std.mem.eql(u64, &plain.parms_id, &ct.parms_id)) return error.InvalidArgument;
+        if (plain.coeff_count != degree * cms) return error.InvalidArgument;
+    } else if (plain.coeff_count > degree) {
+        return error.InvalidArgument;
+    }
+
+    const ct_ntt = ct.is_ntt_form;
+    var result = try ct.clone(allocator);
+    errdefer result.deinit();
+
+    var lifted: ?[]u64 = null;
+    defer if (lifted) |values| allocator.free(values);
+    const plain_rns: []const u64 = if (plain_ntt) plain.data else blk: {
+        const values = try liftPlaintext(allocator, level, plain);
+        for (0..cms) |i| {
+            ntt.forward(&level.ntt_tables[i], values[i * degree ..][0..degree]);
+        }
+        lifted = values;
+        break :blk values;
+    };
+
+    for (0..result.size) |k| {
+        const poly = result.poly(k);
+        if (!ct_ntt) {
+            for (0..cms) |i| ntt.forward(&level.ntt_tables[i], poly[i * degree ..][0..degree]);
+        }
+        for (0..cms) |i| {
+            const q = level.params.coeff_modulus[i].value;
+            const block = poly[i * degree ..][0..degree];
+            const plain_block = plain_rns[i * degree ..][0..degree];
+            for (0..degree) |c| {
+                block[c] = mod_arith.multiplyMod(block[c], plain_block[c], q);
+            }
+        }
+        if (!ct_ntt) {
+            for (0..cms) |i| ntt.inverse(&level.ntt_tables[i], poly[i * degree ..][0..degree]);
+        }
+    }
+
+    if (ct_ntt or plain_ntt) result.scale = ct.scale * plain.scale;
+    return result;
+}
+
+pub fn transformToNtt(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+) errors.Error!ciphertext.Ciphertext {
+    const level = try validate(ctx, ct);
+    if (ct.is_ntt_form) return error.InvalidState;
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+
+    var result = try ct.clone(allocator);
+    errdefer result.deinit();
+    for (0..result.size) |k| {
+        const poly = result.poly(k);
+        for (0..cms) |i| ntt.forward(&level.ntt_tables[i], poly[i * degree ..][0..degree]);
+    }
+    result.is_ntt_form = true;
+    return result;
+}
+
+pub fn transformFromNtt(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+) errors.Error!ciphertext.Ciphertext {
+    const level = try validate(ctx, ct);
+    if (!ct.is_ntt_form) return error.InvalidState;
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+
+    var result = try ct.clone(allocator);
+    errdefer result.deinit();
+    for (0..result.size) |k| {
+        const poly = result.poly(k);
+        for (0..cms) |i| ntt.inverse(&level.ntt_tables[i], poly[i * degree ..][0..degree]);
+    }
+    result.is_ntt_form = false;
+    return result;
+}
+
+pub fn modSwitchToNext(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+) errors.Error!ciphertext.Ciphertext {
+    const level = try validate(ctx, ct);
+    if (ct.is_ntt_form) return error.InvalidArgument;
+    if (std.mem.eql(u64, &ct.parms_id, &ctx.lastParmsId())) return error.InvalidArgument;
+    const next = ctx.nextContextData(ct.parms_id) orelse return error.InvalidArgument;
+    const degree = level.params.poly_modulus_degree;
+
+    var result = try ciphertext.Ciphertext.init(allocator);
+    errdefer result.deinit();
+    try result.resize(ctx, next.parms_id, ct.size);
+    result.is_ntt_form = false;
+    result.scale = 1.0;
+    result.correction_factor = 1;
+
+    for (0..ct.size) |k| {
+        level.rns_tool.divideAndRoundQLast(
+            try views.RnsView.init(@constCast(ct.polyConst(k)), degree),
+            try views.RnsView.init(result.poly(k), degree),
+        );
+    }
+    return result;
+}
+
 test "BFV square and relinearize" {
     const allocator = std.testing.allocator;
     var parms = try @import("../params.zig").EncryptionParameters.init(allocator, .bfv);
@@ -459,4 +668,220 @@ test "BFV add/sub/negate" {
     defer neg_plain.deinit();
     try std.testing.expectEqual((65537 - 5) % 65537, neg_plain.data[0]);
     try std.testing.expectEqual((65537 - 7) % 65537, neg_plain.data[1]);
+}
+
+test "BFV add/sub/multiply plaintext" {
+    const allocator = std.testing.allocator;
+    var parms = try @import("../params.zig").EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(2048);
+    const mods = try @import("../modulus.zig").CoeffModulus.create(allocator, 2048, &.{ 27, 27 });
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(65537);
+    var ctx = try context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var keygen = try @import("../key_generator.zig").KeyGenerator.init(
+        allocator,
+        &ctx,
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    );
+    defer keygen.deinit();
+
+    var plain = try plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(3);
+    plain.data[0] = 3;
+    plain.data[1] = 5;
+    plain.data[2] = 7;
+
+    var enc = @import("../encryptor.zig").Encryptor.init(allocator, &ctx, .{ 2, 4, 6, 8, 10, 12, 14, 16 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&plain);
+    defer ct.deinit();
+
+    var dec = @import("../decryptor.zig").Decryptor.init(allocator, &ctx, keygen.secretKey());
+
+    var sum = try addPlain(allocator, &ctx, &ct, &plain);
+    defer sum.deinit();
+    var sum_plain = try dec.decrypt(&sum);
+    defer sum_plain.deinit();
+    try std.testing.expectEqualSlices(u64, &.{ 6, 10, 14 }, sum_plain.data);
+
+    var diff = try subPlain(allocator, &ctx, &ct, &plain);
+    defer diff.deinit();
+    var diff_plain = try dec.decrypt(&diff);
+    defer diff_plain.deinit();
+    try std.testing.expectEqual(@as(usize, 1), diff_plain.coeff_count);
+    try std.testing.expectEqual(@as(u64, 0), diff_plain.data[0]);
+
+    var five = try plaintext.Plaintext.init(allocator);
+    defer five.deinit();
+    try five.resize(1);
+    five.data[0] = 5;
+
+    var product = try multiplyPlain(allocator, &ctx, &ct, &five);
+    defer product.deinit();
+    var product_plain = try dec.decrypt(&product);
+    defer product_plain.deinit();
+    try std.testing.expectEqualSlices(u64, &.{ 15, 25, 35 }, product_plain.data);
+
+    // Multiplication is negacyclic polynomial multiplication: p(x) * x shifts
+    // the coefficients of p.
+    var monomial = try plaintext.Plaintext.init(allocator);
+    defer monomial.deinit();
+    try monomial.resize(2);
+    monomial.data[1] = 1;
+    var shifted = try multiplyPlain(allocator, &ctx, &ct, &monomial);
+    defer shifted.deinit();
+    var shifted_plain = try dec.decrypt(&shifted);
+    defer shifted_plain.deinit();
+    try std.testing.expectEqualSlices(u64, &.{ 0, 3, 5, 7 }, shifted_plain.data);
+}
+
+test "BFV NTT transforms roundtrip" {
+    const allocator = std.testing.allocator;
+    var parms = try @import("../params.zig").EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(2048);
+    const mods = try @import("../modulus.zig").CoeffModulus.create(allocator, 2048, &.{ 27, 27 });
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(65537);
+    var ctx = try context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var keygen = try @import("../key_generator.zig").KeyGenerator.init(
+        allocator,
+        &ctx,
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    );
+    defer keygen.deinit();
+
+    var plain = try plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(3);
+    plain.data[0] = 3;
+    plain.data[1] = 5;
+    plain.data[2] = 7;
+
+    var enc = @import("../encryptor.zig").Encryptor.init(allocator, &ctx, .{ 2, 4, 6, 8, 10, 12, 14, 16 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&plain);
+    defer ct.deinit();
+
+    var ntt_ct = try transformToNtt(allocator, &ctx, &ct);
+    defer ntt_ct.deinit();
+    try std.testing.expect(ntt_ct.is_ntt_form);
+
+    var back = try transformFromNtt(allocator, &ctx, &ntt_ct);
+    defer back.deinit();
+    try std.testing.expect(!back.is_ntt_form);
+    try std.testing.expectEqualSlices(u64, ct.data, back.data);
+
+    var dec = @import("../decryptor.zig").Decryptor.init(allocator, &ctx, keygen.secretKey());
+    var original = try dec.decrypt(&ct);
+    defer original.deinit();
+    var roundtrip = try dec.decrypt(&back);
+    defer roundtrip.deinit();
+    try std.testing.expectEqualSlices(u64, original.data, roundtrip.data);
+
+    try std.testing.expectError(error.InvalidState, transformToNtt(allocator, &ctx, &ntt_ct));
+    try std.testing.expectError(error.InvalidState, transformFromNtt(allocator, &ctx, &ct));
+
+    // NTT-form ciphertext times NTT-form plaintext: p(x) * 5.
+    const level = ctx.getContextData(ct.parms_id).?;
+    const degree = ct.poly_modulus_degree;
+    const cms = ct.coeff_modulus_size;
+
+    var five = try plaintext.Plaintext.init(allocator);
+    defer five.deinit();
+    try five.resize(1);
+    five.data[0] = 5;
+
+    var five_ntt = try plaintext.Plaintext.init(allocator);
+    defer five_ntt.deinit();
+    five_ntt.parms_id = ct.parms_id;
+    five_ntt.coeff_count = degree * cms;
+    five_ntt.data = try allocator.realloc(five_ntt.data, five_ntt.coeff_count);
+    @memset(five_ntt.data, 0);
+    const lifted = try liftPlaintext(allocator, level, &five);
+    defer allocator.free(lifted);
+    @memcpy(five_ntt.data, lifted);
+    for (0..cms) |i| {
+        ntt.forward(&level.ntt_tables[i], five_ntt.data[i * degree ..][0..degree]);
+    }
+
+    var ntt_product = try multiplyPlain(allocator, &ctx, &ntt_ct, &five_ntt);
+    defer ntt_product.deinit();
+    try std.testing.expect(ntt_product.is_ntt_form);
+    var ntt_product_coeff = try transformFromNtt(allocator, &ctx, &ntt_product);
+    defer ntt_product_coeff.deinit();
+    var ntt_product_plain = try dec.decrypt(&ntt_product_coeff);
+    defer ntt_product_plain.deinit();
+    try std.testing.expectEqualSlices(u64, &.{ 15, 25, 35 }, ntt_product_plain.data);
+}
+
+test "BFV mod switch to next drops a level" {
+    const allocator = std.testing.allocator;
+    var parms = try @import("../params.zig").EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(2048);
+    const mods = try @import("../modulus.zig").CoeffModulus.create(allocator, 2048, &.{ 27, 27 });
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(65537);
+    var ctx = try context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var keygen = try @import("../key_generator.zig").KeyGenerator.init(
+        allocator,
+        &ctx,
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    );
+    defer keygen.deinit();
+
+    var plain = try plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(3);
+    plain.data[0] = 5;
+    plain.data[1] = 7;
+    plain.data[2] = 9;
+
+    // Encrypt at the key level, as the public-key encryptor does before
+    // switching down to the first data level.
+    var key_level_ct = try rlwe.encryptZeroSymmetric(
+        allocator,
+        &ctx,
+        ctx.keyParmsId(),
+        false,
+        keygen.secretKey(),
+        .{ 2, 4, 6, 8, 10, 12, 14, 16 },
+    );
+    defer key_level_ct.deinit();
+    var marked = try addPlain(allocator, &ctx, &key_level_ct, &plain);
+    defer marked.deinit();
+    try std.testing.expectEqual(@as(usize, 2), marked.coeff_modulus_size);
+
+    var switched = try modSwitchToNext(allocator, &ctx, &marked);
+    defer switched.deinit();
+    const first = ctx.firstParmsId();
+    try std.testing.expect(std.mem.eql(u64, &first, &switched.parms_id));
+    try std.testing.expectEqual(@as(usize, 1), switched.coeff_modulus_size);
+    try std.testing.expect(!switched.is_ntt_form);
+
+    var dec = @import("../decryptor.zig").Decryptor.init(allocator, &ctx, keygen.secretKey());
+    var result = try dec.decrypt(&switched);
+    defer result.deinit();
+    try std.testing.expectEqualSlices(u64, &.{ 5, 7, 9 }, result.data);
+
+    // The first data level is the last level in a two-modulus context.
+    try std.testing.expectError(error.InvalidArgument, modSwitchToNext(allocator, &ctx, &switched));
+
+    var ntt_ct = try transformToNtt(allocator, &ctx, &marked);
+    defer ntt_ct.deinit();
+    try std.testing.expectError(error.InvalidArgument, modSwitchToNext(allocator, &ctx, &ntt_ct));
 }
