@@ -16,9 +16,12 @@
 ## 当前状态
 
 - Phase 0（环境与设计）：**已完成，设计已批准（2026-12-06）**。
-- P1 实施计划已生成：[2026-12-06 P1 基础层 + BFV 垂直切片](superpowers/plans/2026-12-06-p1-foundation-bfv-vertical-slice.md)。
-- 尚未创建 `build.zig`、`src/`、测试或示例；等待执行方式确认。
-- 下一步：选择 subagent-driven 或 native 执行 P1 计划。
+- P1（M0–M14 的 BFV 垂直切片 + M19 密文 valcheck 子集）：**已完成并验证**（2026-12-06，分支 `p1-foundation-bfv`）。
+  - 已实现：limb/模算术/数论/NTT/RNS/RNSTool、模数与参数、`SealContext`、明文/密文、BFV 密钥生成、加解密与噪声预算、BFV `add`/`sub`/`negate`/`addMany`/`multiply`/`square`/`relinearize`、`addPlain`/`subPlain`/`multiplyPlain`、NTT 形态转换、`modSwitchToNext`、`none` 序列化、密文 valcheck。
+  - 验证：`zig build test` **106/106**（88 单元 + 18 集成），Debug / ReleaseSafe / ReleaseFast 全部通过；与 C++ SEAL 4.7.3 KAT 字节级对齐（参数、明文、密文、密钥、`sum`/`product`/`product_relin`、noise budget）；BFV 明文运算、NTT 转换与模切换另有差分字节对齐。
+  - P1 明确未做（后续阶段）：BGV/CKKS、BatchEncoder、Galois/旋转、bitpack/压缩、C ABI、自举、in-place 变体、`multiply_many`、`mod_switch_to`。
+- P1 实施计划：[2026-12-06 P1 基础层 + BFV 垂直切片](superpowers/plans/2026-12-06-p1-foundation-bfv-vertical-slice.md)。
+- 下一步：P2（BGV 与剩余基础设施，待排期）。
 
 ## 文档维护规则
 

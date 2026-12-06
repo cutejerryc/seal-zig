@@ -93,7 +93,7 @@ pub const Ciphertext = struct {
         parms_id: hash.ParmsId,
         size: usize,
     ) errors.Error!void {
-        if (!ctx.parametersSet() or size < 2 or size > limits.max_ciphertext_size) {
+        if (!ctx.parametersSet() or size < limits.min_ciphertext_size or size > limits.max_ciphertext_size) {
             return error.InvalidArgument;
         }
         const level = ctx.getContextData(parms_id) orelse return error.InvalidArgument;
@@ -211,7 +211,7 @@ pub const Ciphertext = struct {
         const size: usize = @intCast(size_u64);
         const degree: usize = @intCast(degree_u64);
         const cms: usize = @intCast(cms_u64);
-        if (size < 2 or degree == 0 or cms == 0) return error.InvalidArgument;
+        if (size < limits.min_ciphertext_size or degree == 0 or cms == 0) return error.InvalidArgument;
         if (correction_factor == 0 or correction_factor != 1) return error.InvalidArgument;
         if (scale != 1.0) return error.InvalidArgument;
 

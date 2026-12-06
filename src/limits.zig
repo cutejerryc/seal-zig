@@ -4,6 +4,7 @@
 pub const min_poly_modulus_degree: usize = 2;
 pub const max_poly_modulus_degree: usize = 131072;
 pub const max_coeff_mod_count: usize = 256;
+pub const min_ciphertext_size: usize = 2;
 pub const max_ciphertext_size: usize = 16;
 /// Largest bit count of an internal RNS prime (product fits in `u128` limbs).
 pub const max_mod_bits: u8 = 61;

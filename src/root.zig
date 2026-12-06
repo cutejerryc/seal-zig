@@ -19,6 +19,7 @@ pub const encryptor = @import("encryptor.zig");
 pub const decryptor = @import("decryptor.zig");
 pub const bfv = @import("schemes/bfv.zig");
 pub const evaluator = @import("evaluator.zig");
+pub const valcheck = @import("valcheck.zig");
 
 pub const core = struct {
     pub const uint = @import("core/uint.zig");
@@ -55,5 +56,6 @@ test {
     _ = @import("decryptor.zig");
     _ = @import("schemes/bfv.zig");
     _ = @import("evaluator.zig");
+    _ = @import("valcheck.zig");
     @import("std").testing.refAllDecls(@This());
 }

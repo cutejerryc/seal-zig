@@ -2,7 +2,7 @@
 
 本文把 SEAL 4.7.3 拆成可独立验收的模块，给出顺序、依赖、测试与“完成”的定义。原则是：**底层先正确，尽早打通垂直切片，再用差分测试锁住语义**。
 
-> 本轮不写代码。以下“Zig 文件”是规划路径，不是已存在的文件。
+> 本文件是 P1 之前的原始规划，保留作为路线图。P1 的实际完成情况见 §3.0；文中规划的 Zig 路径均已落地（除明确标为后续阶段的项）。
 
 ---
 
@@ -57,6 +57,38 @@ hash/random ──────────────────────�
 ---
 
 ## 3. 模块清单与验收
+
+### 3.0 P1 实施状态（2026-12-06）
+
+分支 `p1-foundation-bfv`。`zig build test` **106/106**（88 单元 + 18 集成），Debug / ReleaseSafe / ReleaseFast 全部通过，`zig fmt --check` 干净。KAT 来自 C++ SEAL 4.7.3（commit `61cc4c7`）。
+
+| 模块 | P1 状态 | 实际交付 |
+| --- | --- | --- |
+| M0 仓库骨架与 oracle | **已完成** | `build.zig`、单元/集成测试步骤、C++ oracle、`tests/kat/bfv_p1.json` |
+| M1 `common`/`limits`/`errors` | **已完成** | 公共错误集、SEAL 上限常量、字节序工具 |
+| M2 limb 算术 | **已完成** | 加减乘、长除法、位长、模幂 |
+| M3 小模算术 | **已完成** | Barrett/Montgomery 操作数、`multiplyMod`、模逆 |
+| M4 数论 | **已完成** | Miller–Rabin、最小原根、确定性 `getPrimes` |
+| M5 NTT | **已完成** | Harvey 正/逆变换、scaled 逆变换、KAT 逐系数一致 |
+| M6 RNS 与基转换 | **已完成** | `RnsBase`、快速/精确基转换、`RNSTool` 的 BEHZ 子集 |
+| M7 多项式与视图 | **已完成** | 系数运算、`PolyView`/`RnsView` |
+| M8 哈希与随机 | **已完成** | BLAKE2xb PRNG、`parms_id` 哈希 |
+| M9 模数与参数 | **已完成** | `Modulus`、`EncryptionParameters`、`CoeffModulus`/`PlainModulus`、`none` 序列化 |
+| M10 `SealContext` | **已完成** | key/first/last 链、qualifiers、BFV 缩放字段、每层 NTT/RNS 工具 |
+| M11 明文与密文 | **已完成**（BFV 范围） | `Plaintext`、`Ciphertext`、`none` 序列化；bitpack/压缩未做 |
+| M12 密钥与密钥生成 | **已完成**（BFV 范围） | `SecretKey`/`PublicKey`/`RelinKeys`/`KSwitchKeys`、seed 驱动 `KeyGenerator`；Galois keys 未做 |
+| M13 加密与解密 | **已完成**（BFV 范围） | 对称/公钥加密、BFV 解密、`invariantNoiseBudget` |
+| M14 Evaluator（BFV 基础） | **已完成**（P1 子集） | `add`/`sub`/`negate`/`addMany`、`addPlain`/`subPlain`/`multiplyPlain`、`multiply`/`square`/`relinearize`、`modSwitchToNext`、`transformToNtt`/`transformFromNtt`；未做 `multiplyMany`、`modSwitchTo`、in-place、透明密文 |
+| M15–M18 | 未开始 | BatchEncoder/Galois、BGV、CKKS、全量序列化 |
+| M19 `valcheck` | **已完成**（P1 子集） | 密文 metadata/buffer/data；明文/密钥校验器未移植 |
+| M20 C ABI/示例/基准 | 未开始 | — |
+
+**P1 验收要点**
+
+- 固定参数与种子下，KAT 的 `params_bytes`、`parms_id`、明文、密文、密钥、`sum`、`product`、`product_relin` 与 SEAL 逐字节一致；解密系数与 noise budget 一致。
+- BFV 明文运算、NTT 形态转换、三模数 context 的模切换另用本地 C++ 探针做过逐字节差分验证（探针与样例不进入仓库）。
+- 随机密钥生成只做功能验证：SEAL 的三元采样使用 C++ 分布，字节不可跨编译器复现。
+- 畸形序列化输入（截断、错误 magic/版本、超大 header size、错误 `parms_id`、错误 NTT 字节、损坏嵌套头/计数）全部返回错误且无泄漏。
 
 ### M0：仓库骨架与 oracle（下一轮第一件事）
 
