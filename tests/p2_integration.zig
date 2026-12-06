@@ -1650,3 +1650,240 @@ test "P2 BGV keySwitchPoly negative paths" {
         seal.core.rlwe.keySwitchPoly(allocator, &fx.ctx, fx.ctx.firstParmsId(), target, &valid_shape, 0),
     );
 }
+
+fn bfvFixtureModuli(
+    allocator: std.mem.Allocator,
+    degree: usize,
+    coeff_modulus: []const u64,
+    plain_modulus: u64,
+) !BgvFixture {
+    const mods = try allocator.alloc(seal.modulus.Modulus, coeff_modulus.len);
+    defer allocator.free(mods);
+    for (coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bfv);
+    errdefer parms.deinit();
+    try parms.setPolyModulusDegree(degree);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(plain_modulus);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    errdefer ctx.deinit();
+    return .{ .parms = parms, .ctx = ctx };
+}
+
+test "P2 BFV batching KAT matches BatchEncoder" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBatchBfv(allocator, @embedFile("kat/p2_batch_bfv.json"));
+    defer raw.deinit();
+    var fx = try bfvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var encoder = try seal.batchencoder.BatchEncoder.init(allocator, &fx.ctx);
+    defer encoder.deinit();
+    try std.testing.expectEqual(raw.poly_modulus_degree, encoder.slotCount());
+    try std.testing.expectEqual(raw.poly_modulus_degree, encoder.roots.len);
+    try std.testing.expectEqual(raw.poly_modulus_degree, encoder.index_map.len);
+    const tables = fx.ctx.firstContextData().plain_ntt_tables orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(tables.root, encoder.roots[0]);
+
+    var encoded = try encoder.encodeUnsigned(raw.slots);
+    defer encoded.deinit();
+    try std.testing.expect(!encoded.isNttForm());
+    try std.testing.expectEqual(@as(usize, raw.poly_modulus_degree), encoded.coeff_count);
+    try std.testing.expectEqual(@as(f64, 1.0), encoded.scale);
+    try std.testing.expectEqualSlices(u64, &seal.context.parms_id_zero, &encoded.parms_id);
+    const encoded_bytes = try savedPlaintextBytes(allocator, &encoded);
+    defer allocator.free(encoded_bytes);
+    try std.testing.expectEqualSlices(u8, raw.encoded, encoded_bytes);
+
+    var loaded = try seal.plaintext.Plaintext.load(allocator, &fx.ctx, raw.encoded);
+    defer loaded.deinit();
+    const loaded_snapshot = try allocator.dupe(u64, loaded.data);
+    defer allocator.free(loaded_snapshot);
+    const decoded = try encoder.decodeUnsigned(&loaded);
+    defer allocator.free(decoded);
+    try std.testing.expectEqualSlices(u64, raw.decoded, decoded);
+    try std.testing.expectEqualSlices(u64, loaded_snapshot, loaded.data);
+
+    var signed_encoded = try encoder.encodeSigned(raw.signed_values);
+    defer signed_encoded.deinit();
+    const signed_bytes = try savedPlaintextBytes(allocator, &signed_encoded);
+    defer allocator.free(signed_bytes);
+    try std.testing.expectEqualSlices(u8, raw.signed_encoded, signed_bytes);
+
+    var signed_loaded = try seal.plaintext.Plaintext.load(allocator, &fx.ctx, raw.signed_encoded);
+    defer signed_loaded.deinit();
+    const signed_decoded = try encoder.decodeSigned(&signed_loaded);
+    defer allocator.free(signed_decoded);
+    try std.testing.expectEqualSlices(i64, raw.signed_decoded, signed_decoded);
+}
+
+test "P2 BGV BatchEncoder encodes and decodes unsigned and signed slots" {
+    const allocator = std.testing.allocator;
+    const degree = 4096;
+    const t: u64 = 65537;
+    var fx = try bgvFixtureBits(allocator, degree, &.{ 50, 50 }, t);
+    defer fx.deinit();
+
+    var encoder = try seal.batchencoder.BatchEncoder.init(allocator, &fx.ctx);
+    defer encoder.deinit();
+    try std.testing.expectEqual(degree, encoder.slotCount());
+    try std.testing.expectEqual(degree, encoder.roots.len);
+    try std.testing.expectEqual(degree, encoder.index_map.len);
+    const tables = fx.ctx.firstContextData().plain_ntt_tables orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(tables.root, encoder.roots[0]);
+
+    const unsigned = try allocator.alloc(u64, degree);
+    defer allocator.free(unsigned);
+    for (unsigned, 0..) |*value, i| value.* = (i * 1237 + 5) % t;
+    unsigned[0] = 0;
+    unsigned[1] = t - 1;
+    unsigned[2] = t / 2;
+    unsigned[3] = t / 2 - 1;
+
+    var encoded = try encoder.encodeUnsigned(unsigned);
+    defer encoded.deinit();
+    try std.testing.expect(!encoded.isNttForm());
+    try std.testing.expectEqual(@as(usize, degree), encoded.coeff_count);
+    try std.testing.expectEqual(@as(f64, 1.0), encoded.scale);
+    try std.testing.expectEqualSlices(u64, &seal.context.parms_id_zero, &encoded.parms_id);
+    const decoded = try encoder.decodeUnsigned(&encoded);
+    defer allocator.free(decoded);
+    try std.testing.expectEqualSlices(u64, unsigned, decoded);
+
+    const signed = try allocator.alloc(i64, degree);
+    defer allocator.free(signed);
+    for (signed, 0..) |*value, i| {
+        const magnitude: i64 = @intCast((i * 977) % 32769);
+        value.* = if (i % 2 == 0) magnitude else -magnitude;
+    }
+    signed[0] = 0;
+    signed[1] = 32768; // t / 2
+    signed[2] = -32768; // -t / 2
+    signed[3] = 32767;
+    signed[4] = -32767;
+
+    var signed_encoded = try encoder.encodeSigned(signed);
+    defer signed_encoded.deinit();
+    const signed_decoded = try encoder.decodeSigned(&signed_encoded);
+    defer allocator.free(signed_decoded);
+    try std.testing.expectEqualSlices(i64, signed, signed_decoded);
+
+    // Partial vectors leave the remaining slots zero.
+    var partial = try encoder.encodeUnsigned(unsigned[0..5]);
+    defer partial.deinit();
+    const partial_decoded = try encoder.decodeUnsigned(&partial);
+    defer allocator.free(partial_decoded);
+    try std.testing.expectEqualSlices(u64, unsigned[0..5], partial_decoded[0..5]);
+    for (partial_decoded[5..]) |value| try std.testing.expectEqual(@as(u64, 0), value);
+
+    var partial_signed = try encoder.encodeSigned(signed[0..5]);
+    defer partial_signed.deinit();
+    const partial_signed_decoded = try encoder.decodeSigned(&partial_signed);
+    defer allocator.free(partial_signed_decoded);
+    try std.testing.expectEqualSlices(i64, signed[0..5], partial_signed_decoded[0..5]);
+    for (partial_signed_decoded[5..]) |value| try std.testing.expectEqual(@as(i64, 0), value);
+}
+
+test "P2 BGV basic KAT BatchEncoder decodes decrypted slots" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvBasic(allocator, @embedFile("kat/p2_bgv_basic.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var encoder = try seal.batchencoder.BatchEncoder.init(allocator, &fx.ctx);
+    defer encoder.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &fx.ctx, raw.secret_key);
+    defer secret.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, &secret);
+
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ct.deinit();
+    var plain = try dec.decrypt(&ct);
+    defer plain.deinit();
+    const slots = try encoder.decodeUnsigned(&plain);
+    defer allocator.free(slots);
+    try std.testing.expectEqualSlices(u64, raw.decrypted_slots, slots);
+
+    // R26: Task 8 deferred the slots-square check until BatchEncoder existed.
+    var relin = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.relin);
+    defer relin.deinit();
+    var product_plain = try dec.decrypt(&relin);
+    defer product_plain.deinit();
+    const product_slots = try encoder.decodeUnsigned(&product_plain);
+    defer allocator.free(product_slots);
+    try std.testing.expectEqualSlices(u64, raw.decrypted_product_slots, product_slots);
+}
+
+test "P2 BatchEncoder negative paths" {
+    const allocator = std.testing.allocator;
+
+    // t = 12289 has no primitive 2N = 8192-th root of unity, so batching is off.
+    var non_batch_fx = try bgvFixtureBits(allocator, 4096, &.{ 50, 50 }, 12289);
+    defer non_batch_fx.deinit();
+    try std.testing.expect(!non_batch_fx.ctx.firstContextData().qualifiers.using_batching);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.batchencoder.BatchEncoder.init(allocator, &non_batch_fx.ctx),
+    );
+
+    const degree = 4096;
+    const t: u64 = 65537;
+    var fx = try bgvFixtureBits(allocator, degree, &.{ 50, 50 }, t);
+    defer fx.deinit();
+    var encoder = try seal.batchencoder.BatchEncoder.init(allocator, &fx.ctx);
+    defer encoder.deinit();
+
+    const too_many = try allocator.alloc(u64, degree + 1);
+    defer allocator.free(too_many);
+    @memset(too_many, 0);
+    try std.testing.expectError(error.InvalidArgument, encoder.encodeUnsigned(too_many));
+    const too_many_signed = try allocator.alloc(i64, degree + 1);
+    defer allocator.free(too_many_signed);
+    @memset(too_many_signed, 0);
+    try std.testing.expectError(error.InvalidArgument, encoder.encodeSigned(too_many_signed));
+
+    // Values must be smaller than the plain modulus...
+    try std.testing.expectError(error.InvalidArgument, encoder.encodeUnsigned(&.{t}));
+    try std.testing.expectError(error.InvalidArgument, encoder.encodeUnsigned(&.{ 0, t + 1 }));
+
+    // ... and signed magnitudes at most t / 2.
+    try std.testing.expectError(error.InvalidArgument, encoder.encodeSigned(&.{@as(i64, 32769)}));
+    try std.testing.expectError(error.InvalidArgument, encoder.encodeSigned(&.{@as(i64, -32769)}));
+    try std.testing.expectError(
+        error.InvalidArgument,
+        encoder.encodeSigned(&.{@as(i64, std.math.minInt(i64))}),
+    );
+
+    // NTT-form plaintexts cannot be decoded.
+    var ntt_plain = try seal.plaintext.Plaintext.init(allocator);
+    defer ntt_plain.deinit();
+    try ntt_plain.resize(degree);
+    ntt_plain.parms_id = fx.ctx.firstParmsId();
+    try std.testing.expectError(error.InvalidArgument, encoder.decodeUnsigned(&ntt_plain));
+    try std.testing.expectError(error.InvalidArgument, encoder.decodeSigned(&ntt_plain));
+
+    // A coefficient count above the slot count is rejected.
+    var oversized = try seal.plaintext.Plaintext.init(allocator);
+    defer oversized.deinit();
+    try oversized.resize(degree + 1);
+    try std.testing.expectError(error.InvalidArgument, encoder.decodeUnsigned(&oversized));
+    try std.testing.expectError(error.InvalidArgument, encoder.decodeSigned(&oversized));
+
+    // A data buffer shorter than the declared coefficient count is rejected.
+    var inconsistent = try seal.plaintext.Plaintext.init(allocator);
+    defer inconsistent.deinit();
+    try inconsistent.resize(10);
+    inconsistent.coeff_count = 20;
+    try std.testing.expectError(error.InvalidArgument, encoder.decodeUnsigned(&inconsistent));
+    try std.testing.expectError(error.InvalidArgument, encoder.decodeSigned(&inconsistent));
+
+    // A coefficient-form value at or above the plain modulus is rejected.
+    var out_of_range = try seal.plaintext.Plaintext.init(allocator);
+    defer out_of_range.deinit();
+    try out_of_range.resize(4);
+    out_of_range.data[2] = t;
+    try std.testing.expectError(error.InvalidArgument, encoder.decodeUnsigned(&out_of_range));
+    try std.testing.expectError(error.InvalidArgument, encoder.decodeSigned(&out_of_range));
+}
