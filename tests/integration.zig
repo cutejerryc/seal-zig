@@ -176,3 +176,57 @@ test "Ciphertext load/save matches SEAL KAT bytes" {
     try std.testing.expectEqual(raw.ciphertext.len, writer.pos);
     try std.testing.expectEqualSlices(u8, raw.ciphertext, buffer);
 }
+
+test "SecretKey/PublicKey/RelinKeys match SEAL KAT bytes" {
+    const allocator = std.testing.allocator;
+    var raw = try kat.load(allocator, @embedFile("kat/bfv_p1.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(raw.plain_modulus);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &ctx, raw.secret_key);
+    defer secret.deinit();
+    try std.testing.expectEqual(@as(usize, 2), secret.coeff_modulus_size);
+    try std.testing.expectEqual(@as(usize, 2 * 2048), secret.data.len);
+    try std.testing.expectEqualSlices(u64, &ctx.keyParmsId(), &secret.parms_id);
+    const secret_buf = try allocator.alloc(u8, secret.saveSize());
+    defer allocator.free(secret_buf);
+    var secret_writer = seal.serialization.Writer.init(secret_buf);
+    try secret.save(&secret_writer);
+    try std.testing.expectEqual(raw.secret_key.len, secret_writer.pos);
+    try std.testing.expectEqualSlices(u8, raw.secret_key, secret_buf);
+
+    var public = try seal.keys.PublicKey.load(allocator, &ctx, raw.public_key);
+    defer public.deinit();
+    try std.testing.expect(public.ct.is_ntt_form);
+    try std.testing.expectEqual(@as(usize, 2), public.ct.size);
+    try std.testing.expectEqualSlices(u64, &ctx.keyParmsId(), &public.ct.parms_id);
+    const public_buf = try allocator.alloc(u8, public.saveSize());
+    defer allocator.free(public_buf);
+    var public_writer = seal.serialization.Writer.init(public_buf);
+    try public.save(&public_writer);
+    try std.testing.expectEqual(raw.public_key.len, public_writer.pos);
+    try std.testing.expectEqualSlices(u8, raw.public_key, public_buf);
+
+    var relin = try seal.keys.RelinKeys.load(allocator, &ctx, raw.relin_keys);
+    defer relin.deinit();
+    try std.testing.expectEqual(@as(usize, 1), relin.inner.keys.len);
+    try std.testing.expectEqual(@as(usize, 1), relin.inner.keys[0].len);
+    try std.testing.expectEqualSlices(u64, &ctx.keyParmsId(), &relin.inner.parms_id);
+    try std.testing.expect(relin.inner.keys[0][0].ct.is_ntt_form);
+    const relin_buf = try allocator.alloc(u8, relin.saveSize());
+    defer allocator.free(relin_buf);
+    var relin_writer = seal.serialization.Writer.init(relin_buf);
+    try relin.save(&relin_writer);
+    try std.testing.expectEqual(raw.relin_keys.len, relin_writer.pos);
+    try std.testing.expectEqualSlices(u8, raw.relin_keys, relin_buf);
+}
