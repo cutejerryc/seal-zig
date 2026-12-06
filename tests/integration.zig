@@ -230,3 +230,32 @@ test "SecretKey/PublicKey/RelinKeys match SEAL KAT bytes" {
     try std.testing.expectEqual(raw.relin_keys.len, relin_writer.pos);
     try std.testing.expectEqualSlices(u8, raw.relin_keys, relin_buf);
 }
+
+test "BFV decryption matches SEAL KAT plaintext" {
+    const allocator = std.testing.allocator;
+    var raw = try kat.load(allocator, @embedFile("kat/bfv_p1.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(raw.plain_modulus);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &ctx, raw.secret_key);
+    defer secret.deinit();
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &ctx, raw.ciphertext);
+    defer ct.deinit();
+    var expected = try seal.plaintext.Plaintext.load(allocator, &ctx, raw.plaintext);
+    defer expected.deinit();
+
+    var actual = try seal.core.rlwe.decryptBfv(allocator, &ctx, &ct, &secret);
+    defer actual.deinit();
+    try std.testing.expectEqual(expected.coeff_count, actual.coeff_count);
+    try std.testing.expectEqualSlices(u64, expected.data, actual.data);
+}

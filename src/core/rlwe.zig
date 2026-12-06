@@ -1,0 +1,718 @@
+//! RLWE primitives for BFV: SEAL-compatible noise/uniform/ternary sampling,
+//! zero encryption in symmetric and asymmetric form, BFV decryption, and
+//! relinearization key switching.
+//!
+//! Sampling follows `seal::util::rlwe` in SEAL 4.7.3. The random stream is our
+//! Blake2xb PRNG, so generated objects are reproducible from a seed but are
+//! not byte-identical to SEAL objects (SEAL's ternary sampler depends on the
+//! C++ standard library distribution).
+
+const std = @import("std");
+const errors = @import("../errors.zig");
+const limits = @import("../limits.zig");
+const random = @import("../random.zig");
+const context = @import("../context.zig");
+const ciphertext = @import("../ciphertext.zig");
+const plaintext = @import("../plaintext.zig");
+const keys = @import("../keys.zig");
+const ntt = @import("ntt.zig");
+const views = @import("views.zig");
+const mod_arith = @import("mod_arith.zig");
+
+fn levelModuli(
+    level: *const context.ContextData,
+    buf: *[limits.max_coeff_mod_count]u64,
+) []const u64 {
+    for (level.params.coeff_modulus, 0..) |m, i| buf[i] = m.value;
+    return buf[0..level.params.coeff_modulus.len];
+}
+
+fn totalWords(size: usize, degree: usize, cms: usize) errors.Error!usize {
+    const a = std.math.mul(usize, size, degree) catch return error.InvalidArgument;
+    return std.math.mul(usize, a, cms) catch return error.InvalidArgument;
+}
+
+/// Samples a ternary polynomial. Each coefficient is one of `{0, 1, q-1}` for
+/// every modulus; the same ternary value is represented in each RNS component.
+pub fn samplePolyTernary(
+    allocator: std.mem.Allocator,
+    rng: *random.Blake2xbPrng,
+    moduli: []const u64,
+    degree: usize,
+) errors.Error![]u64 {
+    if (moduli.len == 0 or degree == 0 or moduli.len > limits.max_coeff_mod_count) {
+        return error.InvalidArgument;
+    }
+    const total = try totalWords(1, degree, moduli.len);
+    const out = try allocator.alloc(u64, total);
+    errdefer allocator.free(out);
+
+    for (0..degree) |c| {
+        const max_multiple = std.math.maxInt(u64) - (std.math.maxInt(u64) % 3);
+        var random_value = rng.nextU64();
+        while (random_value >= max_multiple) random_value = rng.nextU64();
+        const value = random_value % 3;
+        for (moduli, 0..) |q, j| {
+            out[j * degree + c] = switch (value) {
+                0 => q - 1,
+                1 => 0,
+                else => 1,
+            };
+        }
+    }
+    return out;
+}
+
+/// SEAL `sample_poly_uniform`: pre-fill `cms * degree` words, then perform
+/// per-modulus rejection sampling with fresh 64-bit draws.
+pub fn samplePolyUniform(
+    allocator: std.mem.Allocator,
+    rng: *random.Blake2xbPrng,
+    moduli: []const u64,
+    degree: usize,
+) errors.Error![]u64 {
+    if (moduli.len == 0 or degree == 0 or moduli.len > limits.max_coeff_mod_count) {
+        return error.InvalidArgument;
+    }
+    const total = try totalWords(1, degree, moduli.len);
+    const out = try allocator.alloc(u64, total);
+    errdefer allocator.free(out);
+
+    const bytes = std.mem.sliceAsBytes(out);
+    rng.fill(bytes);
+    for (out, 0..) |*word, i| {
+        word.* = std.mem.readInt(u64, bytes[i * 8 ..][0..8], .little);
+    }
+
+    const max_random = std.math.maxInt(u64);
+    for (moduli, 0..) |q, j| {
+        const max_multiple = max_random - (max_random % q);
+        for (out[j * degree ..][0..degree]) |*value| {
+            var rand = value.*;
+            while (rand >= max_multiple) {
+                var fresh: [8]u8 = undefined;
+                rng.fill(&fresh);
+                rand = std.mem.readInt(u64, &fresh, .little);
+            }
+            value.* = rand % q;
+        }
+    }
+    return out;
+}
+
+fn hammingWeight(byte: u8) i32 {
+    return @intCast(@popCount(byte));
+}
+
+/// SEAL default CBD sampler: six bytes per coefficient, mask `0x1F` on bytes
+/// 2 and 5, value in `[-21, 21]`, negatives represented as `q - |value|`.
+pub fn samplePolyCbd(
+    allocator: std.mem.Allocator,
+    rng: *random.Blake2xbPrng,
+    moduli: []const u64,
+    degree: usize,
+) errors.Error![]u64 {
+    if (moduli.len == 0 or degree == 0 or moduli.len > limits.max_coeff_mod_count) {
+        return error.InvalidArgument;
+    }
+    const total = try totalWords(1, degree, moduli.len);
+    const out = try allocator.alloc(u64, total);
+    errdefer allocator.free(out);
+
+    for (0..degree) |c| {
+        var x: [6]u8 = undefined;
+        rng.fill(&x);
+        x[2] &= 0x1F;
+        x[5] &= 0x1F;
+        const positive = hammingWeight(x[0]) + hammingWeight(x[1]) + hammingWeight(x[2]);
+        const negative = hammingWeight(x[3]) + hammingWeight(x[4]) + hammingWeight(x[5]);
+        const noise = positive - negative;
+        for (moduli, 0..) |q, j| {
+            out[j * degree + c] = if (noise < 0)
+                q - @as(u64, @intCast(-noise))
+            else
+                @as(u64, @intCast(noise));
+        }
+    }
+    return out;
+}
+
+fn validateSecretKey(
+    ctx: *const context.SealContext,
+    secret_key: *const keys.SecretKey,
+) errors.Error!*const context.ContextData {
+    if (!ctx.parametersSet()) return error.InvalidArgument;
+    if (!std.mem.eql(u64, &secret_key.parms_id, &ctx.keyParmsId())) {
+        return error.InvalidArgument;
+    }
+    const key_data = ctx.keyContextData();
+    const expected = key_data.params.poly_modulus_degree * key_data.params.coeff_modulus.len;
+    if (secret_key.data.len != expected) return error.InvalidArgument;
+    return key_data;
+}
+
+fn validatePublicKey(
+    ctx: *const context.SealContext,
+    public_key: *const keys.PublicKey,
+) errors.Error!*const context.ContextData {
+    if (!ctx.parametersSet()) return error.InvalidArgument;
+    const key_data = ctx.keyContextData();
+    if (!public_key.ct.is_ntt_form or public_key.ct.size != 2) return error.InvalidArgument;
+    if (!std.mem.eql(u64, &public_key.ct.parms_id, &key_data.parms_id)) {
+        return error.InvalidArgument;
+    }
+    if (public_key.ct.poly_modulus_degree != key_data.params.poly_modulus_degree or
+        public_key.ct.coeff_modulus_size != key_data.params.coeff_modulus.len)
+    {
+        return error.InvalidArgument;
+    }
+    if (public_key.ct.data.len != 2 * key_data.params.poly_modulus_degree * key_data.params.coeff_modulus.len) {
+        return error.InvalidArgument;
+    }
+    return key_data;
+}
+
+/// SEAL `encrypt_zero_symmetric`, parameterized by an explicit seed instead
+/// of the parameter random generator. `is_ntt_form=true` is used for key
+/// generation; ordinary BFV encryption uses `false`.
+pub fn encryptZeroSymmetric(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    parms_id: context.ParmsId,
+    is_ntt_form: bool,
+    secret_key: *const keys.SecretKey,
+    seed: random.Seed,
+) errors.Error!ciphertext.Ciphertext {
+    const key_data = try validateSecretKey(ctx, secret_key);
+    const level = ctx.getContextData(parms_id) orelse return error.InvalidArgument;
+    if (level.params.scheme != .bfv) return error.InvalidArgument;
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    const key_cms = key_data.params.coeff_modulus.len;
+    if (degree == 0 or cms == 0 or cms > key_cms or degree != key_data.params.poly_modulus_degree) {
+        return error.InvalidArgument;
+    }
+
+    var moduli_buf: [limits.max_coeff_mod_count]u64 = undefined;
+    const moduli = levelModuli(level, &moduli_buf);
+    var prng = random.Blake2xbPrng.init(seed);
+
+    const a = try samplePolyUniform(allocator, &prng, moduli, degree);
+    defer allocator.free(a);
+    const e = try samplePolyCbd(allocator, &prng, moduli, degree);
+    defer allocator.free(e);
+
+    var ct = try ciphertext.Ciphertext.init(allocator);
+    errdefer ct.deinit();
+    try ct.resize(ctx, parms_id, 2);
+    ct.is_ntt_form = is_ntt_form;
+
+    for (0..cms) |i| {
+        @memcpy(ct.poly(1)[i * degree ..][0..degree], a[i * degree ..][0..degree]);
+        if (!is_ntt_form) ntt.forward(&level.ntt_tables[i], a[i * degree ..][0..degree]);
+        ntt.forward(&level.ntt_tables[i], e[i * degree ..][0..degree]);
+    }
+
+    for (0..cms) |i| {
+        const q = moduli[i];
+        const c0 = ct.poly(0)[i * degree ..][0..degree];
+        const a_ntt = a[i * degree ..][0..degree];
+        const sk_block = secret_key.data[i * degree ..][0..degree];
+        const e_block = e[i * degree ..][0..degree];
+        for (0..degree) |c| {
+            const product = mod_arith.multiplyMod(a_ntt[c], sk_block[c], q);
+            c0[c] = mod_arith.negateMod(mod_arith.addMod(product, e_block[c], q), q);
+        }
+        if (!is_ntt_form) ntt.inverse(&level.ntt_tables[i], c0);
+    }
+    return ct;
+}
+
+/// SEAL `encrypt_zero_asymmetric`: `c[j] = public_key[j] * u + e[j]`.
+pub fn encryptZeroAsymmetric(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    parms_id: context.ParmsId,
+    is_ntt_form: bool,
+    public_key: *const keys.PublicKey,
+    seed: random.Seed,
+) errors.Error!ciphertext.Ciphertext {
+    const key_data = try validatePublicKey(ctx, public_key);
+    const level = ctx.getContextData(parms_id) orelse return error.InvalidArgument;
+    if (level.params.scheme != .bfv) return error.InvalidArgument;
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    const key_cms = key_data.params.coeff_modulus.len;
+    if (degree == 0 or cms == 0 or cms > key_cms or degree != key_data.params.poly_modulus_degree) {
+        return error.InvalidArgument;
+    }
+
+    var moduli_buf: [limits.max_coeff_mod_count]u64 = undefined;
+    const moduli = levelModuli(level, &moduli_buf);
+    var prng = random.Blake2xbPrng.init(seed);
+
+    const u = try samplePolyTernary(allocator, &prng, moduli, degree);
+    defer allocator.free(u);
+
+    var ct = try ciphertext.Ciphertext.init(allocator);
+    errdefer ct.deinit();
+    try ct.resize(ctx, parms_id, 2);
+    ct.is_ntt_form = is_ntt_form;
+
+    for (0..cms) |i| {
+        const u_block = u[i * degree ..][0..degree];
+        ntt.forward(&level.ntt_tables[i], u_block);
+        const q = moduli[i];
+        for (0..2) |k| {
+            const pk_block = public_key.ct.polyConst(k)[i * degree ..][0..degree];
+            const out = ct.poly(k)[i * degree ..][0..degree];
+            for (0..degree) |c| {
+                out[c] = mod_arith.multiplyMod(u_block[c], pk_block[c], q);
+            }
+        }
+    }
+
+    if (!is_ntt_form) {
+        for (0..2) |k| {
+            for (0..cms) |i| {
+                ntt.inverse(&level.ntt_tables[i], ct.poly(k)[i * degree ..][0..degree]);
+            }
+        }
+    }
+
+    for (0..2) |k| {
+        const e = try samplePolyCbd(allocator, &prng, moduli, degree);
+        defer allocator.free(e);
+        for (0..cms) |i| {
+            const q = moduli[i];
+            if (is_ntt_form) ntt.forward(&level.ntt_tables[i], e[i * degree ..][0..degree]);
+            const out = ct.poly(k)[i * degree ..][0..degree];
+            for (0..degree) |c| {
+                out[c] = mod_arith.addMod(out[c], e[i * degree + c], q);
+            }
+        }
+    }
+    return ct;
+}
+
+/// BFV decryption: `phase = sum c_k * s^k mod q`, then exact
+/// `round(t/q * phase) mod t` via `RnsTool.decryptScaleAndRound`.
+pub fn decryptBfv(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    secret_key: *const keys.SecretKey,
+) errors.Error!plaintext.Plaintext {
+    const key_data = try validateSecretKey(ctx, secret_key);
+    if (!ctx.parametersSet()) return error.InvalidArgument;
+    const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
+    if (level.params.scheme != .bfv or ct.is_ntt_form or ct.size < 2) {
+        return error.InvalidArgument;
+    }
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    const key_cms = key_data.params.coeff_modulus.len;
+    if (ct.size > limits.max_ciphertext_size or cms == 0 or cms > key_cms or
+        ct.poly_modulus_degree != degree or ct.coeff_modulus_size != cms)
+    {
+        return error.InvalidArgument;
+    }
+
+    var moduli_buf: [limits.max_coeff_mod_count]u64 = undefined;
+    const moduli = levelModuli(level, &moduli_buf);
+    const total = try totalWords(1, degree, cms);
+
+    const phase = try allocator.alloc(u64, total);
+    defer allocator.free(phase);
+    const acc = try allocator.alloc(u64, total);
+    defer allocator.free(acc);
+    const power = try allocator.alloc(u64, total);
+    defer allocator.free(power);
+    const tmp = try allocator.alloc(u64, degree);
+    defer allocator.free(tmp);
+    @memset(acc, 0);
+    for (0..cms) |i| {
+        @memcpy(power[i * degree ..][0..degree], secret_key.data[i * degree ..][0..degree]);
+    }
+
+    var k: usize = 1;
+    while (k < ct.size) : (k += 1) {
+        const component = ct.polyConst(k);
+        for (0..cms) |i| {
+            @memcpy(tmp, component[i * degree ..][0..degree]);
+            ntt.forward(&level.ntt_tables[i], tmp);
+            const q = moduli[i];
+            const acc_block = acc[i * degree ..][0..degree];
+            const power_block = power[i * degree ..][0..degree];
+            for (0..degree) |c| {
+                const product = mod_arith.multiplyMod(tmp[c], power_block[c], q);
+                acc_block[c] = mod_arith.addMod(acc_block[c], product, q);
+            }
+        }
+        if (k + 1 < ct.size) {
+            for (0..cms) |i| {
+                const q = moduli[i];
+                const power_block = power[i * degree ..][0..degree];
+                const sk_block = secret_key.data[i * degree ..][0..degree];
+                for (0..degree) |c| {
+                    power_block[c] = mod_arith.multiplyMod(power_block[c], sk_block[c], q);
+                }
+            }
+        }
+    }
+
+    for (0..cms) |i| {
+        ntt.inverse(&level.ntt_tables[i], acc[i * degree ..][0..degree]);
+        const q = moduli[i];
+        const phase_block = phase[i * degree ..][0..degree];
+        const acc_block = acc[i * degree ..][0..degree];
+        const c0 = ct.polyConst(0)[i * degree ..][0..degree];
+        for (0..degree) |c| {
+            phase_block[c] = mod_arith.addMod(acc_block[c], c0[c], q);
+        }
+    }
+
+    var plain = try plaintext.Plaintext.init(allocator);
+    errdefer plain.deinit();
+    try plain.resize(degree);
+
+    level.rns_tool.decryptScaleAndRound(
+        try views.RnsView.init(phase, degree),
+        try views.PolyView.init(plain.data, degree),
+    );
+
+    var significant = degree;
+    while (significant > 0 and plain.data[significant - 1] == 0) significant -= 1;
+    try plain.resize(@max(significant, 1));
+    return plain;
+}
+
+fn roundedKeySwitchProduct(
+    prod: u64,
+    t_last: u64,
+    qk: u64,
+    qi: u64,
+    qk_half: u64,
+    inv_qk: u64,
+) u64 {
+    const reduced_t = if (qk > qi) t_last % qi else t_last;
+    const fix = qi - (qk_half % qi);
+    const delta = prod + 2 * qi - (reduced_t + fix);
+    return mod_arith.multiplyMod(delta % qi, inv_qk, qi);
+}
+
+/// Switches the last component of `ct` into components 0 and 1 using the
+/// `key_index`-th key vector. This is the BFV `Evaluator::switch_key` path:
+/// the last RNS prime `qk` is the special modulus, digits are the coefficient
+/// components modulo each `q_i`, and the dot products are divided by `qk`.
+///
+/// P1 restricts the target to the first data level (where the dropped prime is
+/// the last key modulus) and to coefficient-form ciphertexts.
+pub fn keySwitch(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    key_set: *const keys.KSwitchKeys,
+    key_index: usize,
+) errors.Error!ciphertext.Ciphertext {
+    if (!ctx.parametersSet()) return error.InvalidArgument;
+    const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
+    if (level.params.scheme != .bfv or ct.is_ntt_form or ct.size < 3) {
+        return error.InvalidArgument;
+    }
+    if (!std.mem.eql(u64, &ct.parms_id, &ctx.firstParmsId())) return error.InvalidArgument;
+    if (!std.mem.eql(u64, &key_set.parms_id, &ctx.keyParmsId())) return error.InvalidArgument;
+    if (key_index >= key_set.keys.len) return error.InvalidArgument;
+
+    const key_data = ctx.keyContextData();
+    const degree = level.params.poly_modulus_degree;
+    const decomp = level.params.coeff_modulus.len;
+    const key_cms = key_data.params.coeff_modulus.len;
+    if (degree != key_data.params.poly_modulus_degree or decomp == 0 or decomp + 1 != key_cms) {
+        return error.InvalidArgument;
+    }
+    const key_vector = key_set.keys[key_index];
+    if (key_vector.len < decomp) return error.InvalidArgument;
+    for (key_vector[0..decomp]) |*pk| {
+        _ = try validatePublicKey(ctx, pk);
+    }
+
+    var moduli_buf: [limits.max_coeff_mod_count]u64 = undefined;
+    const moduli = levelModuli(level, &moduli_buf);
+    const target = ct.polyConst(ct.size - 1);
+    const qk = key_data.params.coeff_modulus[decomp].value;
+    const qk_half = qk >> 1;
+
+    var result = try ciphertext.Ciphertext.init(allocator);
+    errdefer result.deinit();
+    try result.resize(ctx, ct.parms_id, ct.size - 1);
+    result.is_ntt_form = false;
+    result.scale = ct.scale;
+    result.correction_factor = ct.correction_factor;
+    for (0..result.size) |k| {
+        @memcpy(result.poly(k), ct.polyConst(k));
+    }
+
+    const acc = try allocator.alloc(u64, 2 * degree);
+    defer allocator.free(acc);
+    const t_last = try allocator.alloc(u64, 2 * degree);
+    defer allocator.free(t_last);
+    const tmp = try allocator.alloc(u64, degree);
+    defer allocator.free(tmp);
+    const acc0 = acc[0..degree];
+    const acc1 = acc[degree..];
+    const last0 = t_last[0..degree];
+    const last1 = t_last[degree..];
+
+    // Dot products modulo the special prime qk.
+    @memset(acc, 0);
+    for (0..decomp) |j| {
+        for (0..degree) |c| tmp[c] = target[j * degree + c] % qk;
+        ntt.forward(&key_data.ntt_tables[decomp], tmp);
+        const pk0 = key_vector[j].ct.polyConst(0)[decomp * degree ..][0..degree];
+        const pk1 = key_vector[j].ct.polyConst(1)[decomp * degree ..][0..degree];
+        for (0..degree) |c| {
+            acc0[c] = mod_arith.addMod(acc0[c], mod_arith.multiplyMod(tmp[c], pk0[c], qk), qk);
+            acc1[c] = mod_arith.addMod(acc1[c], mod_arith.multiplyMod(tmp[c], pk1[c], qk), qk);
+        }
+    }
+    ntt.inverse(&key_data.ntt_tables[decomp], acc0);
+    ntt.inverse(&key_data.ntt_tables[decomp], acc1);
+    for (0..degree) |c| {
+        last0[c] = mod_arith.addMod(acc0[c], qk_half, qk);
+        last1[c] = mod_arith.addMod(acc1[c], qk_half, qk);
+    }
+
+    for (0..decomp) |i| {
+        const qi = moduli[i];
+        const inv_qk = mod_arith.tryInvert(qk % qi, qi) orelse return error.InvalidArgument;
+        @memset(acc, 0);
+        for (0..decomp) |j| {
+            for (0..degree) |c| tmp[c] = target[j * degree + c] % qi;
+            ntt.forward(&key_data.ntt_tables[i], tmp);
+            const pk0 = key_vector[j].ct.polyConst(0)[i * degree ..][0..degree];
+            const pk1 = key_vector[j].ct.polyConst(1)[i * degree ..][0..degree];
+            for (0..degree) |c| {
+                acc0[c] = mod_arith.addMod(acc0[c], mod_arith.multiplyMod(tmp[c], pk0[c], qi), qi);
+                acc1[c] = mod_arith.addMod(acc1[c], mod_arith.multiplyMod(tmp[c], pk1[c], qi), qi);
+            }
+        }
+        ntt.inverse(&key_data.ntt_tables[i], acc0);
+        ntt.inverse(&key_data.ntt_tables[i], acc1);
+        for (0..degree) |c| {
+            const v0 = roundedKeySwitchProduct(acc0[c], last0[c], qk, qi, qk_half, inv_qk);
+            const v1 = roundedKeySwitchProduct(acc1[c], last1[c], qk, qi, qk_half, inv_qk);
+            result.poly(0)[i * degree + c] = mod_arith.addMod(
+                result.poly(0)[i * degree + c],
+                v0,
+                qi,
+            );
+            result.poly(1)[i * degree + c] = mod_arith.addMod(
+                result.poly(1)[i * degree + c],
+                v1,
+                qi,
+            );
+        }
+    }
+    return result;
+}
+
+fn testContext(allocator: std.mem.Allocator) !context.SealContext {
+    var parms = try @import("../params.zig").EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(2048);
+    const mods = try @import("../modulus.zig").CoeffModulus.create(allocator, 2048, &.{ 27, 27 });
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(65537);
+    return context.SealContext.init(allocator, &parms, true, .tc128);
+}
+
+fn makeSecretKey(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    seed: random.Seed,
+) !keys.SecretKey {
+    var key = try keys.SecretKey.init(allocator);
+    errdefer key.deinit();
+    const key_data = ctx.keyContextData();
+    const degree = key_data.params.poly_modulus_degree;
+    const cms = key_data.params.coeff_modulus.len;
+    key.parms_id = key_data.parms_id;
+    key.coeff_modulus_size = cms;
+    var moduli_buf: [limits.max_coeff_mod_count]u64 = undefined;
+    const moduli = levelModuli(key_data, &moduli_buf);
+    var prng = random.Blake2xbPrng.init(seed);
+    const sampled = try samplePolyTernary(allocator, &prng, moduli, degree);
+    key.data = sampled;
+    for (0..cms) |i| ntt.forward(&key_data.ntt_tables[i], key.data[i * degree ..][0..degree]);
+    return key;
+}
+
+test "ternary sampling is per-modulus {0,1,q-1}" {
+    var rng = random.Blake2xbPrng.init(.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    const moduli = [_]u64{ 12289, 40961 };
+    const poly = try samplePolyTernary(std.testing.allocator, &rng, &moduli, 64);
+    defer std.testing.allocator.free(poly);
+    for (moduli, 0..) |q, j| {
+        for (poly[j * 64 ..][0..64]) |c| {
+            try std.testing.expect(c == 0 or c == 1 or c == q - 1);
+        }
+    }
+}
+
+test "uniform sampling is per-modulus reduced" {
+    var rng = random.Blake2xbPrng.init(.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    const moduli = [_]u64{ 12289, 40961 };
+    const poly = try samplePolyUniform(std.testing.allocator, &rng, &moduli, 64);
+    defer std.testing.allocator.free(poly);
+    for (moduli, 0..) |q, j| {
+        for (poly[j * 64 ..][0..64]) |c| try std.testing.expect(c < q);
+    }
+}
+
+test "CBD sampling is small and per-modulus signed" {
+    var rng = random.Blake2xbPrng.init(.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    const moduli = [_]u64{ 12289, 40961 };
+    const poly = try samplePolyCbd(std.testing.allocator, &rng, &moduli, 64);
+    defer std.testing.allocator.free(poly);
+    for (moduli, 0..) |q, j| {
+        for (poly[j * 64 ..][0..64]) |c| {
+            try std.testing.expect(c <= 21 or c >= q - 21);
+        }
+    }
+}
+
+test "symmetric and asymmetric zero encryption decrypt to zero" {
+    const allocator = std.testing.allocator;
+    var ctx = try testContext(allocator);
+    defer ctx.deinit();
+    const seed: random.Seed = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+
+    var sk = try makeSecretKey(allocator, &ctx, seed);
+    defer sk.deinit();
+
+    var sym = try encryptZeroSymmetric(allocator, &ctx, ctx.firstParmsId(), false, &sk, .{ 9, 9, 9, 9, 9, 9, 9, 9 });
+    defer sym.deinit();
+    var sym_plain = try decryptBfv(allocator, &ctx, &sym, &sk);
+    defer sym_plain.deinit();
+    try std.testing.expectEqual(@as(usize, 1), sym_plain.coeff_count);
+    try std.testing.expectEqual(@as(u64, 0), sym_plain.data[0]);
+
+    const pk_ct = try encryptZeroSymmetric(allocator, &ctx, ctx.keyParmsId(), true, &sk, .{ 2, 3, 4, 5, 6, 7, 8, 9 });
+    var pk = keys.PublicKey{ .allocator = allocator, .ct = pk_ct };
+    defer pk.deinit();
+    var asym = try encryptZeroAsymmetric(allocator, &ctx, ctx.firstParmsId(), false, &pk, .{ 3, 4, 5, 6, 7, 8, 9, 10 });
+    defer asym.deinit();
+    var asym_plain = try decryptBfv(allocator, &ctx, &asym, &sk);
+    defer asym_plain.deinit();
+    try std.testing.expectEqual(@as(usize, 1), asym_plain.coeff_count);
+    try std.testing.expectEqual(@as(u64, 0), asym_plain.data[0]);
+}
+
+test "key switch preserves an encoded plaintext" {
+    const allocator = std.testing.allocator;
+    var ctx = try testContext(allocator);
+    defer ctx.deinit();
+    const seed: random.Seed = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var sk = try makeSecretKey(allocator, &ctx, seed);
+    defer sk.deinit();
+
+    const key_data = ctx.keyContextData();
+    const level = ctx.firstContextData();
+    const degree = level.params.poly_modulus_degree;
+    const key_cms = key_data.params.coeff_modulus.len;
+    const qk = key_data.params.coeff_modulus[key_cms - 1].value;
+    const q0 = level.params.coeff_modulus[0].value;
+
+    // Build a relinearization key manually: Enc(s^2) with a q_last factor on
+    // every key modulus except the last one.
+    var relin_ct = try ciphertext.Ciphertext.init(allocator);
+    var relin_moved = false;
+    errdefer if (!relin_moved) relin_ct.deinit();
+    try relin_ct.resize(&ctx, ctx.keyParmsId(), 2);
+    relin_ct.is_ntt_form = true;
+    {
+        var moduli_buf: [limits.max_coeff_mod_count]u64 = undefined;
+        const moduli = levelModuli(key_data, &moduli_buf);
+        var prng = random.Blake2xbPrng.init(.{ 21, 22, 23, 24, 25, 26, 27, 28 });
+        const a = try samplePolyUniform(allocator, &prng, moduli, degree);
+        defer allocator.free(a);
+        const e = try samplePolyCbd(allocator, &prng, moduli, degree);
+        defer allocator.free(e);
+        for (0..key_cms) |i| {
+            ntt.forward(&key_data.ntt_tables[i], a[i * degree ..][0..degree]);
+            ntt.forward(&key_data.ntt_tables[i], e[i * degree ..][0..degree]);
+        }
+        for (0..key_cms) |i| {
+            const q = key_data.params.coeff_modulus[i].value;
+            const factor = if (i == key_cms - 1) 0 else qk % q;
+            const c0 = relin_ct.poly(0)[i * degree ..][0..degree];
+            const c1 = relin_ct.poly(1)[i * degree ..][0..degree];
+            const sk_block = sk.data[i * degree ..][0..degree];
+            for (0..degree) |c| {
+                const s2 = mod_arith.multiplyMod(sk_block[c], sk_block[c], q);
+                const as = mod_arith.multiplyMod(a[i * degree + c], sk_block[c], q);
+                const scaled = mod_arith.multiplyMod(factor, s2, q);
+                c0[c] = mod_arith.subMod(mod_arith.subMod(scaled, as, q), e[i * degree + c], q);
+                c1[c] = a[i * degree + c];
+            }
+        }
+    }
+
+    var key_set = try keys.KSwitchKeys.init(allocator);
+    defer key_set.deinit();
+    allocator.free(key_set.keys);
+    key_set.parms_id = ctx.keyParmsId();
+    key_set.keys = try allocator.alloc([]keys.PublicKey, 1);
+    key_set.keys[0] = try allocator.alloc(keys.PublicKey, 1);
+    key_set.keys[0][0] = keys.PublicKey{ .allocator = allocator, .ct = relin_ct };
+    relin_moved = true;
+
+    var ct = try encryptZeroSymmetric(allocator, &ctx, ctx.firstParmsId(), false, &sk, .{ 31, 32, 33, 34, 35, 36, 37, 38 });
+    defer ct.deinit();
+    try ct.resize(&ctx, ctx.firstParmsId(), 3);
+
+    const message = try allocator.alloc(u64, degree);
+    defer allocator.free(message);
+    for (message, 0..) |*value, c| value.* = (c * 7 + 3) % 97;
+
+    // Add an encoding of the message and a small c2 term whose s^2
+    // contribution is cancelled in c0.
+    const delta = level.coeff_div_plain_modulus[0];
+    const c0 = ct.poly(0)[0..degree];
+    const c2 = ct.poly(2)[0..degree];
+    for (0..degree) |c| {
+        c2[c] = @intCast(c % 3);
+        c0[c] = mod_arith.addMod(c0[c], mod_arith.multiplyMod(delta, message[c], q0), q0);
+    }
+    const term = try allocator.alloc(u64, degree);
+    defer allocator.free(term);
+    @memcpy(term, c2);
+    ntt.forward(&level.ntt_tables[0], term);
+    for (0..degree) |c| {
+        const s = sk.data[c];
+        term[c] = mod_arith.multiplyMod(
+            term[c],
+            mod_arith.multiplyMod(s, s, q0),
+            q0,
+        );
+    }
+    ntt.inverse(&level.ntt_tables[0], term);
+    for (0..degree) |c| c0[c] = mod_arith.subMod(c0[c], term[c], q0);
+
+    var before = try decryptBfv(allocator, &ctx, &ct, &sk);
+    defer before.deinit();
+    try std.testing.expectEqual(@as(usize, degree), before.coeff_count);
+    try std.testing.expectEqualSlices(u64, message, before.data);
+
+    var switched = try keySwitch(allocator, &ctx, &ct, &key_set, 0);
+    defer switched.deinit();
+    try std.testing.expectEqual(@as(usize, 2), switched.size);
+    try std.testing.expect(!switched.is_ntt_form);
+
+    var after = try decryptBfv(allocator, &ctx, &switched, &sk);
+    defer after.deinit();
+    try std.testing.expectEqual(@as(usize, degree), after.coeff_count);
+    try std.testing.expectEqualSlices(u64, message, after.data);
+}

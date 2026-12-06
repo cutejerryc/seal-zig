@@ -69,6 +69,13 @@ pub const Ciphertext = struct {
         return self.data[index * stride ..][0..stride];
     }
 
+    pub fn polyConst(self: *const Ciphertext, index: usize) []const u64 {
+        std.debug.assert(index < self.size);
+        const stride = self.poly_modulus_degree * self.coeff_modulus_size;
+        std.debug.assert(self.data.len >= self.size * stride);
+        return self.data[index * stride ..][0..stride];
+    }
+
     /// P1 has no separate capacity field, so reserving is equivalent to
     /// resizing to `size_capacity`; `size` becomes `size_capacity`.
     pub fn reserve(

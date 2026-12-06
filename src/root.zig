@@ -24,6 +24,7 @@ pub const core = struct {
     pub const rns = @import("core/rns.zig");
     pub const rnstool = @import("core/rnstool.zig");
     pub const poly = @import("core/poly.zig");
+    pub const rlwe = @import("core/rlwe.zig");
 };
 
 test {
@@ -36,6 +37,7 @@ test {
     _ = @import("core/rns.zig");
     _ = @import("core/rnstool.zig");
     _ = @import("core/poly.zig");
+    _ = @import("core/rlwe.zig");
     _ = @import("serialization.zig");
     _ = @import("modulus.zig");
     _ = @import("params.zig");
