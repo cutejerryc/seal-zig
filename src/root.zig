@@ -8,7 +8,12 @@ pub const security = @import("security.zig");
 pub const hash = @import("hash.zig");
 pub const random = @import("random.zig");
 
+pub const core = struct {
+    pub const uint = @import("core/uint.zig");
+};
+
 test {
     // Pull the imported modules' tests into the `zig build test` run.
+    _ = @import("core/uint.zig");
     @import("std").testing.refAllDecls(@This());
 }
