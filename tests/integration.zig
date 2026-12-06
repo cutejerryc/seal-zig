@@ -326,3 +326,61 @@ test "noise budget matches SEAL KAT" {
     var dec = seal.decryptor.Decryptor.init(allocator, &ctx, &secret);
     try std.testing.expectEqual(raw.noise_budget, try dec.invariantNoiseBudget(&ct));
 }
+
+test "BFV add and multiply match SEAL KAT" {
+    const allocator = std.testing.allocator;
+    var raw = try kat.load(allocator, @embedFile("kat/bfv_p1.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(raw.plain_modulus);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var ct1 = try seal.ciphertext.Ciphertext.load(allocator, &ctx, raw.ciphertext);
+    defer ct1.deinit();
+    var ct2 = try seal.ciphertext.Ciphertext.load(allocator, &ctx, raw.ciphertext);
+    defer ct2.deinit();
+
+    var sum = try seal.bfv.add(allocator, &ctx, &ct1, &ct2);
+    defer sum.deinit();
+    try std.testing.expectEqual(raw.sum.len, sum.saveSize());
+    const sum_buf = try allocator.alloc(u8, sum.saveSize());
+    defer allocator.free(sum_buf);
+    var sum_writer = seal.serialization.Writer.init(sum_buf);
+    try sum.save(&sum_writer);
+    try std.testing.expectEqualSlices(u8, raw.sum, sum_buf);
+
+    var product = try seal.bfv.multiply(allocator, &ctx, &ct1, &ct2);
+    defer product.deinit();
+    try std.testing.expectEqual(@as(usize, 3), product.size);
+    const product_buf = try allocator.alloc(u8, product.saveSize());
+    defer allocator.free(product_buf);
+    var product_writer = seal.serialization.Writer.init(product_buf);
+    try product.save(&product_writer);
+    try std.testing.expectEqualSlices(u8, raw.product, product_buf);
+
+    var relin = try seal.keys.RelinKeys.load(allocator, &ctx, raw.relin_keys);
+    defer relin.deinit();
+    var relin_product = try seal.bfv.relinearize(allocator, &ctx, &product, &relin);
+    defer relin_product.deinit();
+    try std.testing.expectEqual(@as(usize, 2), relin_product.size);
+    const relin_buf = try allocator.alloc(u8, relin_product.saveSize());
+    defer allocator.free(relin_buf);
+    var relin_writer = seal.serialization.Writer.init(relin_buf);
+    try relin_product.save(&relin_writer);
+    try std.testing.expectEqualSlices(u8, raw.product_relin, relin_buf);
+
+    var secret = try seal.keys.SecretKey.load(allocator, &ctx, raw.secret_key);
+    defer secret.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &ctx, &secret);
+    var decrypted = try dec.decrypt(&relin_product);
+    defer decrypted.deinit();
+    try std.testing.expectEqualSlices(u64, raw.decrypted_product_relin, decrypted.data);
+}
