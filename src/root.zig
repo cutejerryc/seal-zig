@@ -13,6 +13,8 @@ pub const core = struct {
     pub const mod_arith = @import("core/mod_arith.zig");
     pub const numth = @import("core/numth.zig");
     pub const ntt = @import("core/ntt.zig");
+    pub const views = @import("core/views.zig");
+    pub const rns = @import("core/rns.zig");
 };
 
 test {
@@ -21,5 +23,7 @@ test {
     _ = @import("core/mod_arith.zig");
     _ = @import("core/numth.zig");
     _ = @import("core/ntt.zig");
+    _ = @import("core/views.zig");
+    _ = @import("core/rns.zig");
     @import("std").testing.refAllDecls(@This());
 }
