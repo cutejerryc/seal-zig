@@ -875,7 +875,7 @@ test "RnsView slices" {
     try std.testing.expectEqualSlices(u64, &.{ 4, 5, 6 }, v.poly(1));
 }
 
-test "base conversion matches CRT reference" {
+test "base conversion matches the SEAL fast-convert formula" {
     const allocator = std.testing.allocator;
     var ibase = try RnsBase.init(allocator, &.{ 3, 5 });
     defer ibase.deinit();
@@ -884,7 +884,8 @@ test "base conversion matches CRT reference" {
     var conv = try BaseConverter.init(allocator, ibase, obase);
     defer conv.deinit();
 
-    // 输入 x ≡ 1 mod 3, x ≡ 2 mod 5 => x = 7
+    // 输入 x ≡ 1 mod 3, x ≡ 2 mod 5。SEAL fast_convert 的中间值为
+    // 22 = 7 + 15；它保留 q 的倍数，交给 RNSTool 的 fastFloor 修正。
     var in_data: [2 * 4]u64 = undefined;
     var out_data: [2 * 4]u64 = undefined;
     for (0..4) |i| {
@@ -894,10 +895,10 @@ test "base conversion matches CRT reference" {
     const in = try RnsView.init(&in_data, 4);
     const out = try RnsView.init(&out_data, 4);
     conv.fastConvert(in, out);
-    // 7 mod 7 = 0; 7 mod 11 = 7
+    // 22 mod 7 = 1; 22 mod 11 = 0
     for (0..4) |i| {
-        try std.testing.expectEqual(@as(u64, 0), out_data[i]);
-        try std.testing.expectEqual(@as(u64, 7), out_data[4 + i]);
+        try std.testing.expectEqual(@as(u64, 1), out_data[i]);
+        try std.testing.expectEqual(@as(u64, 0), out_data[4 + i]);
     }
 }
 ```
