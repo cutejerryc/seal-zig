@@ -56,6 +56,10 @@ pub const RnsTool = struct {
     inv_q_last_mod_q: []mod_arith.Operand,
     inv_q_last_mod_t: u64,
     q_last_mod_t: u64,
+    /// `(prod(q) / q_i) mod t`, used by the exact q -> t conversion.
+    q_to_t_prod_mod_t: []u64,
+    /// `prod(q) mod t`, used by the exact q -> t conversion.
+    q_mod_t: u64,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -277,6 +281,14 @@ pub const RnsTool = struct {
         const inv_q_last_mod_t = try invertValue(q_last % plain_modulus, plain_modulus);
         const q_last_mod_t = q_last % plain_modulus;
 
+        // ---- exact q -> t conversion precomputation ----
+        const q_to_t_prod_mod_t = try allocator.alloc(u64, q_size);
+        errdefer allocator.free(q_to_t_prod_mod_t);
+        for (0..q_size) |i| {
+            q_to_t_prod_mod_t[i] = rns.moduloLimbs(base_q.puncturedProd(i), plain_modulus);
+        }
+        const q_mod_t = base_q.baseProdModulo(plain_modulus);
+
         // ---- converters ----
         const m_tilde_scale = try allocator.alloc(u64, q_size);
         defer allocator.free(m_tilde_scale);
@@ -372,6 +384,8 @@ pub const RnsTool = struct {
             .inv_q_last_mod_q = inv_q_last_mod_q,
             .inv_q_last_mod_t = inv_q_last_mod_t,
             .q_last_mod_t = q_last_mod_t,
+            .q_to_t_prod_mod_t = q_to_t_prod_mod_t,
+            .q_mod_t = q_mod_t,
         };
     }
 
@@ -400,6 +414,7 @@ pub const RnsTool = struct {
         a.free(self.intt_scalar_q);
         a.free(self.intt_scalar_Bsk);
         a.free(self.inv_q_last_mod_q);
+        a.free(self.q_to_t_prod_mod_t);
         self.* = undefined;
     }
 
@@ -629,6 +644,100 @@ pub const RnsTool = struct {
         }
     }
 
+    /// SEAL `mod_t_and_divide_q_last_ntt`: BGV modulus switch from q to q
+    /// without its last prime. Both `input` and `output` are in NTT form and
+    /// the correction factor is left to the caller.
+    pub fn modTAndDivideQLastNtt(
+        self: *const RnsTool,
+        input: views.RnsView,
+        ntt_tables: []const ntt.NttTables,
+        output: views.RnsView,
+    ) errors.Error!void {
+        const q_size = self.base_q.size();
+        if (q_size < 2 or
+            input.degree != self.poly_degree or
+            output.degree != self.poly_degree or
+            input.base_size != q_size or
+            output.base_size != q_size - 1 or
+            ntt_tables.len != q_size)
+        {
+            return error.InvalidArgument;
+        }
+
+        const degree = self.poly_degree;
+        const t = self.plain_modulus;
+        const q_last = self.base_q.at(q_size - 1);
+
+        const c_last = try self.allocator.alloc(u64, degree);
+        defer self.allocator.free(c_last);
+        @memcpy(c_last, input.constPoly(q_size - 1));
+        ntt.inverse(&ntt_tables[q_size - 1], c_last);
+
+        // neg[j] = -c_last[j] * q_last^-1 mod t.
+        const neg = try self.allocator.alloc(u64, degree);
+        defer self.allocator.free(neg);
+        for (c_last, 0..) |value, j| {
+            const negated = mod_arith.negateMod(value % t, t);
+            neg[j] = @intCast((@as(u128, negated) * self.inv_q_last_mod_t) % t);
+        }
+
+        const delta = try self.allocator.alloc(u64, degree);
+        defer self.allocator.free(delta);
+
+        for (0..q_size - 1) |i| {
+            const q = self.base_q.at(i);
+            const q_last_mod_q = q_last % q;
+            const q_lazy = 4 * q;
+            const in_i = input.constPoly(i);
+            const out_i = output.poly(i);
+
+            for (0..degree) |j| {
+                delta[j] = @intCast((@as(u128, neg[j]) * q_last_mod_q + c_last[j]) % q);
+            }
+            ntt.forward(&ntt_tables[i], delta);
+
+            const inv_q_last_mod_q = self.inv_q_last_mod_q[i].operand;
+            for (0..degree) |j| {
+                const value = (@as(u128, in_i[j]) + @as(u128, q_lazy) - @as(u128, delta[j])) % q;
+                out_i[j] = mod_arith.multiplyMod(@intCast(value), inv_q_last_mod_q, q);
+            }
+        }
+    }
+
+    /// SEAL `decrypt_modt`: exact base conversion from q to t. Returns the
+    /// centered representative's value modulo t: for the CRT value `x` in
+    /// `[0, q)`, the result is `(x - floor(x/q + 1/2) * q) mod t`, not an
+    /// arbitrary `x mod t`.
+    pub fn decryptModt(self: *const RnsTool, phase: views.RnsView, output: views.PolyView) errors.Error!void {
+        const q_size = self.base_q.size();
+        if (phase.base_size != q_size or
+            phase.degree != self.poly_degree or
+            output.degree != self.poly_degree)
+        {
+            return error.InvalidArgument;
+        }
+
+        const t = self.plain_modulus;
+        const q_mod_t = self.q_mod_t % t;
+        for (0..phase.degree) |c| {
+            var v_f: f64 = 0.0;
+            var dst: u64 = 0;
+            for (0..q_size) |i| {
+                const q = self.base_q.at(i);
+                const y = mod_arith.multiplyMod(
+                    phase.data[i * phase.degree + c],
+                    self.base_q.invPuncturedProdMod(i),
+                    q,
+                );
+                v_f += @as(f64, @floatFromInt(y)) / @as(f64, @floatFromInt(q));
+                dst = @intCast((@as(u128, y) * self.q_to_t_prod_mod_t[i] + dst) % t);
+            }
+            const v: u64 = @intFromFloat(v_f + 0.5);
+            const correction: u64 = @intCast((@as(u128, v % t) * q_mod_t) % t);
+            output.data[c] = (dst + t - correction) % t;
+        }
+    }
+
     /// SEAL `decrypt_scale_and_round`: exact `round(t/q * |phase|_q) mod t`.
     pub fn decryptScaleAndRound(self: *const RnsTool, phase: views.RnsView, output: views.PolyView) void {
         const q_size = self.base_q.size();
@@ -832,4 +941,223 @@ test "decryptScaleAndRound matches big-int reference" {
         const expected: u64 = @intCast((@as(u128, t) * x + (q0 * q1) / 2) / (q0 * q1) % t);
         try std.testing.expectEqual(expected, output[c]);
     }
+}
+
+fn limbsIsGreater(a: []const u64, b: []const u64) bool {
+    var i = @max(a.len, b.len);
+    while (i > 0) {
+        i -= 1;
+        const av = if (i < a.len) a[i] else 0;
+        const bv = if (i < b.len) b[i] else 0;
+        if (av != bv) return av > bv;
+    }
+    return false;
+}
+
+fn baseProdU128(base: *const rns.RnsBase) u128 {
+    std.debug.assert(base.prod_limbs <= 2);
+    var value: u128 = 0;
+    var i = base.prod_limbs;
+    while (i > 0) {
+        i -= 1;
+        value = (value << 64) | base.base_prod[i];
+    }
+    return value;
+}
+
+/// Big-integer reference for `decryptModt`: rebuild the CRT value in `[0, Q)`
+/// with `uint` limbs, then apply the centered-representative rule.
+fn expectDecryptModtMatchesCrt(
+    allocator: std.mem.Allocator,
+    base: *const rns.RnsBase,
+    phase: []const u64,
+    degree: usize,
+    t: u64,
+    output: []const u64,
+) !void {
+    const q_size = base.size();
+    const limb_count = base.limb_count;
+    const prod = base.base_prod[0..base.prod_limbs];
+
+    const half = try allocator.alloc(u64, limb_count);
+    defer allocator.free(half);
+    var half_remainder: [1]u64 = undefined;
+    try uint.divModLimbs(half, &half_remainder, prod, &.{2});
+
+    const acc = try allocator.alloc(u64, limb_count + 2);
+    defer allocator.free(acc);
+    const term = try allocator.alloc(u64, limb_count + 2);
+    defer allocator.free(term);
+    const x = try allocator.alloc(u64, limb_count);
+    defer allocator.free(x);
+    const diff = try allocator.alloc(u64, limb_count);
+    defer allocator.free(diff);
+    const quotient = try allocator.alloc(u64, limb_count + 3);
+    defer allocator.free(quotient);
+
+    for (0..degree) |c| {
+        @memset(acc, 0);
+        for (0..q_size) |i| {
+            @memset(term, 0);
+            const punctured = base.puncturedProd(i);
+            @memcpy(term[0..punctured.len], punctured);
+            var used = punctured.len;
+            used = mulByU64InPlace(term, used, base.invPuncturedProdMod(i));
+            used = mulByU64InPlace(term, used, phase[i * degree + c]);
+            _ = uint.addLimbs(acc, acc, term[0..used]);
+        }
+        try uint.divModLimbs(quotient, x, acc, prod);
+
+        const expected: u64 = if (limbsIsGreater(x, half)) blk: {
+            _ = uint.subLimbs(diff, prod, x);
+            const negative = rns.moduloLimbs(diff, t);
+            break :blk (t - negative) % t;
+        } else rns.moduloLimbs(x, t);
+        try std.testing.expectEqual(expected, output[c]);
+    }
+}
+
+fn fillRandomPhase(phase: []u64, degree: usize, moduli: []const u64, seed: u64) void {
+    var rng = seed;
+    for (0..degree) |c| {
+        for (moduli, 0..) |q, i| {
+            rng = rng *% 6364136223846793005 +% 1442695040888963407;
+            phase[i * degree + c] = rng % q;
+        }
+    }
+}
+
+fn fillCraftedPhase(base: *const rns.RnsBase, phase: []u64, degree: usize, values: []const u128) void {
+    for (values, 0..) |value, c| {
+        for (0..base.size()) |i| {
+            phase[i * degree + c] = @intCast(value % base.at(i));
+        }
+    }
+}
+
+test "decryptModt inverts the centered lift" {
+    const allocator = std.testing.allocator;
+    const degree = 1024;
+    const moduli = [_]u64{ 40961, 65537 };
+    const t: u64 = 12289;
+    var tool = try RnsTool.init(allocator, degree, &moduli, t);
+    defer tool.deinit();
+
+    const phase = try allocator.alloc(u64, moduli.len * degree);
+    defer allocator.free(phase);
+    @memset(phase, 0);
+
+    const values = [_]u64{ 0, 1, (t - 1) / 2, (t + 1) / 2, t - 1 };
+    for (values, 0..) |p, c| {
+        for (moduli, 0..) |q, i| {
+            phase[i * degree + c] = if (p >= (t + 1) / 2) (p + q - t) % q else p;
+        }
+    }
+
+    const output = try allocator.alloc(u64, degree);
+    defer allocator.free(output);
+    try tool.decryptModt(
+        try views.RnsView.init(phase, degree),
+        try views.PolyView.init(output, degree),
+    );
+
+    for (values, 0..) |p, c| try std.testing.expectEqual(p, output[c]);
+}
+
+test "decryptModt matches big-int CRT reference (two moduli)" {
+    const allocator = std.testing.allocator;
+    const degree = 1024;
+    const moduli = [_]u64{ 40961, 65537 };
+    const t: u64 = 17;
+    var tool = try RnsTool.init(allocator, degree, &moduli, t);
+    defer tool.deinit();
+
+    const phase = try allocator.alloc(u64, moduli.len * degree);
+    defer allocator.free(phase);
+    fillRandomPhase(phase, degree, &moduli, 0x123456789abcdef);
+
+    const big_q = baseProdU128(&tool.base_q);
+    const half = big_q / 2;
+    fillCraftedPhase(&tool.base_q, phase, degree, &.{ half - 1, half, half + 1 });
+
+    const output = try allocator.alloc(u64, degree);
+    defer allocator.free(output);
+    try tool.decryptModt(
+        try views.RnsView.init(phase, degree),
+        try views.PolyView.init(output, degree),
+    );
+    try expectDecryptModtMatchesCrt(allocator, &tool.base_q, phase, degree, t, output);
+}
+
+test "decryptModt matches big-int CRT reference (three moduli)" {
+    const allocator = std.testing.allocator;
+    const degree = 1024;
+    const moduli = [_]u64{ 12289, 40961, 65537 };
+    const t: u64 = 17;
+    var tool = try RnsTool.init(allocator, degree, &moduli, t);
+    defer tool.deinit();
+
+    const phase = try allocator.alloc(u64, moduli.len * degree);
+    defer allocator.free(phase);
+    fillRandomPhase(phase, degree, &moduli, 0xfedcba9876543210);
+
+    const big_q = baseProdU128(&tool.base_q);
+    const half = big_q / 2;
+    fillCraftedPhase(&tool.base_q, phase, degree, &.{ half - 1, half, half + 1 });
+
+    const output = try allocator.alloc(u64, degree);
+    defer allocator.free(output);
+    try tool.decryptModt(
+        try views.RnsView.init(phase, degree),
+        try views.PolyView.init(output, degree),
+    );
+    try expectDecryptModtMatchesCrt(allocator, &tool.base_q, phase, degree, t, output);
+}
+
+test "modTAndDivideQLastNtt rejects invalid views and table counts" {
+    const allocator = std.testing.allocator;
+    const degree = 1024;
+    const moduli = [_]u64{ 40961, 65537 };
+    const t: u64 = 12289;
+    var tool = try RnsTool.init(allocator, degree, &moduli, t);
+    defer tool.deinit();
+
+    const tables = try allocator.alloc(ntt.NttTables, moduli.len);
+    defer {
+        for (tables) |*table| table.deinit();
+        allocator.free(tables);
+    }
+    for (tables, 0..) |*table, i| table.* = try ntt.NttTables.init(allocator, moduli[i], degree);
+
+    const input_data = try allocator.alloc(u64, moduli.len * degree);
+    defer allocator.free(input_data);
+    const output_data = try allocator.alloc(u64, degree);
+    defer allocator.free(output_data);
+    const wide_output_data = try allocator.alloc(u64, moduli.len * degree);
+    defer allocator.free(wide_output_data);
+    @memset(input_data, 0);
+    @memset(output_data, 0);
+    @memset(wide_output_data, 0);
+
+    const input = try views.RnsView.init(input_data, degree);
+    const output = try views.RnsView.initWithBase(output_data, degree, 1);
+    // Sanity-check the accepted shape.
+    try tool.modTAndDivideQLastNtt(input, tables, output);
+
+    const short_input = try views.RnsView.init(input_data[0..degree], degree);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        tool.modTAndDivideQLastNtt(short_input, tables, output),
+    );
+
+    const wide_output = try views.RnsView.init(wide_output_data, degree);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        tool.modTAndDivideQLastNtt(input, tables, wide_output),
+    );
+
+    try std.testing.expectError(
+        error.InvalidArgument,
+        tool.modTAndDivideQLastNtt(input, tables[0..1], output),
+    );
 }

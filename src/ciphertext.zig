@@ -212,12 +212,25 @@ pub const Ciphertext = struct {
         const degree: usize = @intCast(degree_u64);
         const cms: usize = @intCast(cms_u64);
         if (size < limits.min_ciphertext_size or degree == 0 or cms == 0) return error.InvalidArgument;
-        if (correction_factor == 0 or correction_factor != 1) return error.InvalidArgument;
+        if (correction_factor == 0) return error.InvalidArgument;
         if (scale != 1.0) return error.InvalidArgument;
 
         const level = ctx.getContextData(id) orelse return error.InvalidArgument;
         if (level.params.poly_modulus_degree != degree or level.params.coeff_modulus.len != cms) {
             return error.InvalidArgument;
+        }
+
+        // SEAL `is_metadata_valid_for`: BFV requires correction factor 1; BGV
+        // requires a non-zero factor below t and invertible modulo t.
+        const scheme = ctx.firstContextData().params.scheme;
+        const plain_modulus = ctx.firstContextData().params.plain_modulus.value;
+        switch (scheme) {
+            .bgv => {
+                if (correction_factor >= plain_modulus or gcd(correction_factor, plain_modulus) != 1) {
+                    return error.InvalidArgument;
+                }
+            },
+            else => if (correction_factor != 1) return error.InvalidArgument,
         }
 
         const total = std.math.mul(usize, size, degree) catch return error.InvalidArgument;
@@ -263,6 +276,17 @@ pub const Ciphertext = struct {
         };
     }
 };
+
+fn gcd(a_in: u64, b_in: u64) u64 {
+    var a = a_in;
+    var b = b_in;
+    while (b != 0) {
+        const t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
 
 fn testContext(allocator: std.mem.Allocator) !context.SealContext {
     var parms = try @import("params.zig").EncryptionParameters.init(allocator, .bfv);
@@ -413,4 +437,114 @@ test "Ciphertext rejects seed marker" {
     var writer = serialization.Writer.init(bytes);
     try ct.save(&writer);
     try std.testing.expectError(error.Unsupported, Ciphertext.load(allocator, &ctx, bytes));
+}
+
+fn schemeTestContext(
+    allocator: std.mem.Allocator,
+    scheme: @import("params.zig").Scheme,
+    degree: usize,
+    coeff_modulus: []const u64,
+    plain_modulus: u64,
+) !context.SealContext {
+    var parms = try @import("params.zig").EncryptionParameters.init(allocator, scheme);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(degree);
+    const mods = try allocator.alloc(@import("modulus.zig").Modulus, coeff_modulus.len);
+    defer allocator.free(mods);
+    for (coeff_modulus, 0..) |value, i| {
+        mods[i] = try @import("modulus.zig").Modulus.init(value);
+    }
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(plain_modulus);
+    return context.SealContext.init(allocator, &parms, true, .tc128);
+}
+
+/// Serializes a size-2 NTT ciphertext with `correction_factor` and returns
+/// the bytes; the caller owns them.
+fn savedCiphertextWithCorrectionFactor(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    correction_factor: u64,
+) ![]u8 {
+    var ct = try Ciphertext.init(allocator);
+    defer ct.deinit();
+    try ct.resize(ctx, ctx.firstParmsId(), 2);
+    ct.is_ntt_form = true;
+    ct.correction_factor = correction_factor;
+    for (ct.data, 0..) |*value, i| value.* = (i * 7 + 3) % 40961;
+
+    const bytes = try allocator.alloc(u8, ct.saveSize());
+    errdefer allocator.free(bytes);
+    var writer = serialization.Writer.init(bytes);
+    try ct.save(&writer);
+    return bytes;
+}
+
+test "BGV ciphertext load accepts correction factor coprime to t" {
+    const allocator = std.testing.allocator;
+    var ctx = try schemeTestContext(allocator, .bgv, 1024, &.{40961}, 12289);
+    defer ctx.deinit();
+
+    const bytes = try savedCiphertextWithCorrectionFactor(allocator, &ctx, 2);
+    defer allocator.free(bytes);
+
+    var loaded = try Ciphertext.load(allocator, &ctx, bytes);
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(u64, 2), loaded.correction_factor);
+    try std.testing.expect(loaded.is_ntt_form);
+    try std.testing.expectEqual(@as(usize, 2), loaded.size);
+    try std.testing.expectEqual(@as(usize, 1), loaded.coeff_modulus_size);
+
+    const resaved = try allocator.alloc(u8, loaded.saveSize());
+    defer allocator.free(resaved);
+    var writer = serialization.Writer.init(resaved);
+    try loaded.save(&writer);
+    try std.testing.expectEqualSlices(u8, bytes, resaved);
+}
+
+test "BGV ciphertext load rejects zero and non-coprime correction factors" {
+    const allocator = std.testing.allocator;
+    var ctx = try schemeTestContext(allocator, .bgv, 1024, &.{40961}, 12289);
+    defer ctx.deinit();
+
+    const bytes = try savedCiphertextWithCorrectionFactor(allocator, &ctx, 2);
+    defer allocator.free(bytes);
+
+    std.mem.writeInt(u64, bytes[81..][0..8], 0, .little);
+    try std.testing.expectError(error.InvalidArgument, Ciphertext.load(allocator, &ctx, bytes));
+
+    // correction factor equal to t is out of range.
+    std.mem.writeInt(u64, bytes[81..][0..8], 12289, .little);
+    try std.testing.expectError(error.InvalidArgument, Ciphertext.load(allocator, &ctx, bytes));
+}
+
+test "BGV ciphertext load checks coprimality for composite t" {
+    const allocator = std.testing.allocator;
+    // t = 15 is composite; the context is still valid (Q > t, q = 1 mod 2N).
+    var ctx = try schemeTestContext(allocator, .bgv, 1024, &.{40961}, 15);
+    defer ctx.deinit();
+    try std.testing.expect(!ctx.firstContextData().qualifiers.using_batching);
+
+    const bytes = try savedCiphertextWithCorrectionFactor(allocator, &ctx, 2);
+    defer allocator.free(bytes);
+
+    var loaded = try Ciphertext.load(allocator, &ctx, bytes);
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(u64, 2), loaded.correction_factor);
+
+    std.mem.writeInt(u64, bytes[81..][0..8], 3, .little);
+    try std.testing.expectError(error.InvalidArgument, Ciphertext.load(allocator, &ctx, bytes));
+
+    std.mem.writeInt(u64, bytes[81..][0..8], 15, .little);
+    try std.testing.expectError(error.InvalidArgument, Ciphertext.load(allocator, &ctx, bytes));
+}
+
+test "BFV ciphertext load still requires correction factor one" {
+    const allocator = std.testing.allocator;
+    var ctx = try testContext(allocator);
+    defer ctx.deinit();
+
+    const bytes = try savedCiphertextWithCorrectionFactor(allocator, &ctx, 2);
+    defer allocator.free(bytes);
+    try std.testing.expectError(error.InvalidArgument, Ciphertext.load(allocator, &ctx, bytes));
 }

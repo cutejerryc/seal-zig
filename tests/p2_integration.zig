@@ -197,6 +197,52 @@ test "P2 BGV modswitch KAT first level parms_id matches" {
     try std.testing.expectEqualSlices(u64, &raw.first_parms_id, &ctx.firstParmsId());
 }
 
+test "P2 BGV modswitch KAT matches modTAndDivideQLastNtt" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvModswitch(allocator, @embedFile("kat/p2_bgv_modswitch.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bgv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| {
+        mods[i] = try seal.modulus.Modulus.init(value);
+    }
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(raw.plain_modulus);
+
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var ciphertext = try seal.ciphertext.Ciphertext.load(allocator, &ctx, raw.ciphertext);
+    defer ciphertext.deinit();
+    var switched = try seal.ciphertext.Ciphertext.load(allocator, &ctx, raw.switched);
+    defer switched.deinit();
+
+    try std.testing.expectEqualSlices(u64, &raw.first_parms_id, &ciphertext.parms_id);
+    try std.testing.expect(ciphertext.is_ntt_form);
+    try std.testing.expectEqual(@as(usize, 2), ciphertext.size);
+    try std.testing.expectEqual(@as(usize, 2), ciphertext.coeff_modulus_size);
+    try std.testing.expect(switched.is_ntt_form);
+    try std.testing.expectEqual(@as(usize, 1), switched.coeff_modulus_size);
+    try std.testing.expectEqual(@as(u64, 65535), switched.correction_factor);
+
+    const first = ctx.firstContextData();
+    const tool = &first.rns_tool;
+    const degree = first.params.poly_modulus_degree;
+    const output_data = try allocator.alloc(u64, degree);
+    defer allocator.free(output_data);
+
+    for (0..ciphertext.size) |k| {
+        const input = try seal.core.views.RnsView.init(ciphertext.poly(k), degree);
+        const output = try seal.core.views.RnsView.initWithBase(output_data, degree, 1);
+        try tool.modTAndDivideQLastNtt(input, first.ntt_tables, output);
+        try std.testing.expectEqualSlices(u64, switched.polyConst(k), output_data);
+    }
+}
+
 test "P2 loaders reject truncated JSON" {
     const allocator = std.testing.allocator;
 
