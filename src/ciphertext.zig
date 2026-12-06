@@ -149,7 +149,17 @@ pub const Ciphertext = struct {
 
     pub fn save(self: *const Ciphertext, writer: *serialization.Writer) errors.Error!void {
         std.debug.assert(self.data.len == self.totalCoeffCount());
-        try serialization.writeHeader(writer, .{ .size = self.saveSize() });
+        try serialization.writeHeader(writer, .{
+            .version_minor = if (self.is_ntt_form) 1 else 0,
+            .size = self.saveSize(),
+        });
+        try self.saveMembers(writer);
+    }
+
+    /// The serialized payload without the top-level header, as used by
+    /// SEAL's `PublicKey` and `KSwitchKeys` wrappers.
+    pub fn saveMembers(self: *const Ciphertext, writer: *serialization.Writer) errors.Error!void {
+        std.debug.assert(self.data.len == self.totalCoeffCount());
         for (self.parms_id) |word| try writer.writeU64(word);
         try writer.writeU8(@intFromBool(self.is_ntt_form));
         try writer.writeU64(self.size);
@@ -281,6 +291,8 @@ test "Ciphertext save/load roundtrip" {
     defer allocator.free(bytes);
     var writer = serialization.Writer.init(bytes);
     try ct.save(&writer);
+    // Coefficient-form ciphertexts use SEAL format minor version 0.
+    try std.testing.expectEqual(@as(u8, 0), bytes[4]);
 
     var loaded = try Ciphertext.load(allocator, &ctx, bytes);
     defer loaded.deinit();
@@ -297,6 +309,27 @@ test "Ciphertext save/load roundtrip" {
     defer clone.deinit();
     try std.testing.expectEqualSlices(u64, loaded.data, clone.data);
     try std.testing.expect(clone.data.ptr != loaded.data.ptr);
+}
+
+test "Ciphertext NTT form uses format minor 1" {
+    const allocator = std.testing.allocator;
+    var ctx = try testContext(allocator);
+    defer ctx.deinit();
+
+    var ct = try Ciphertext.init(allocator);
+    defer ct.deinit();
+    try ct.resize(&ctx, ctx.firstParmsId(), 2);
+    ct.is_ntt_form = true;
+
+    const bytes = try allocator.alloc(u8, ct.saveSize());
+    defer allocator.free(bytes);
+    var writer = serialization.Writer.init(bytes);
+    try ct.save(&writer);
+    try std.testing.expectEqual(@as(u8, 1), bytes[4]);
+
+    var loaded = try Ciphertext.load(allocator, &ctx, bytes);
+    defer loaded.deinit();
+    try std.testing.expect(loaded.is_ntt_form);
 }
 
 test "Ciphertext poly view" {

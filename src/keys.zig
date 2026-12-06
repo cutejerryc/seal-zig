@@ -133,7 +133,8 @@ pub const PublicKey = struct {
     }
 
     pub fn save(self: *const PublicKey, writer: *serialization.Writer) errors.Error!void {
-        try self.ct.save(writer);
+        try serialization.writeHeader(writer, .{ .size = self.saveSize() });
+        try self.ct.saveMembers(writer);
     }
 
     pub fn load(
