@@ -657,7 +657,7 @@ pub fn keySwitchPoly(
 4. relinearize：size 3→2，NTT、cf 不变、parms_id 不变；再解密正确。
 5. BGV keySwitch 负向：非 NTT、size<3、level 非 first、key 层错误、key 组不足 → `InvalidArgument`。
 6. BFV keySwitch/relinearize P1 测试全绿（回归）。
-7. 手算 small case：`N=2048`、`q={36,36}`、`t=65537`、`sec_level=.none` 的 BGV 加密/乘法/relin，验证解密系数（该参数不安全，仅测试用；若预算不足则改用 `N=4096 {50,50}`）。
+7. 多 limb 小例子：`N=2048`、`q={50,50,50}`、`t=65537`、`sec_level=.none`（first level cms=2、key cms=3）；fresh BGV 加密 → `multiply` 解密等于 negacyclic 平方 → `relinearize` size 3→2、解密相等且 budget > 0。覆盖多 limb key switch；KAT 仍覆盖 cms=1 的字节精确路径（该参数不安全，仅测试用）。
 
 - [ ] **Step 1: 写 multiply/square KAT 测试（失败）**
 - [ ] **Step 2: 实现 BGV 乘法/平方，跑测试**
