@@ -1,6 +1,6 @@
-//! RLWE primitives for BFV: SEAL-compatible noise/uniform/ternary sampling,
-//! zero encryption in symmetric and asymmetric form, BFV decryption, and
-//! relinearization key switching.
+//! RLWE primitives for BFV and BGV: SEAL-compatible noise/uniform/ternary
+//! sampling, zero encryption in symmetric and asymmetric form, decryption,
+//! phase computation, and BFV relinearization key switching.
 //!
 //! Sampling follows `seal::util::rlwe` in SEAL 4.7.3. The random stream is our
 //! Blake2xb PRNG, so generated objects are reproducible from a seed but are
@@ -185,7 +185,10 @@ pub fn encryptZeroSymmetric(
 ) errors.Error!ciphertext.Ciphertext {
     const key_data = try validateSecretKey(ctx, secret_key);
     const level = ctx.getContextData(parms_id) orelse return error.InvalidArgument;
-    if (level.params.scheme != .bfv) return error.InvalidArgument;
+    const scheme = level.params.scheme;
+    if (scheme != .bfv and scheme != .bgv) return error.InvalidArgument;
+    // BGV ciphertexts only exist in NTT form; SEAL encrypts directly in NTT.
+    if (scheme == .bgv and !is_ntt_form) return error.InvalidArgument;
     const degree = level.params.poly_modulus_degree;
     const cms = level.params.coeff_modulus.len;
     const key_cms = key_data.params.coeff_modulus.len;
@@ -215,13 +218,19 @@ pub fn encryptZeroSymmetric(
 
     for (0..cms) |i| {
         const q = moduli[i];
+        const t_mod_q = level.params.plain_modulus.value % q;
         const c0 = ct.poly(0)[i * degree ..][0..degree];
         const a_ntt = a[i * degree ..][0..degree];
         const sk_block = secret_key.data[i * degree ..][0..degree];
         const e_block = e[i * degree ..][0..degree];
         for (0..degree) |c| {
             const product = mod_arith.multiplyMod(a_ntt[c], sk_block[c], q);
-            c0[c] = mod_arith.negateMod(mod_arith.addMod(product, e_block[c], q), q);
+            // BGV uses p * e as the error term; BFV uses e directly.
+            const noise = if (scheme == .bgv)
+                mod_arith.multiplyMod(e_block[c], t_mod_q, q)
+            else
+                e_block[c];
+            c0[c] = mod_arith.negateMod(mod_arith.addMod(product, noise, q), q);
         }
         if (!is_ntt_form) ntt.inverse(&level.ntt_tables[i], c0);
     }
@@ -239,7 +248,10 @@ pub fn encryptZeroAsymmetric(
 ) errors.Error!ciphertext.Ciphertext {
     const key_data = try validatePublicKey(ctx, public_key);
     const level = ctx.getContextData(parms_id) orelse return error.InvalidArgument;
-    if (level.params.scheme != .bfv) return error.InvalidArgument;
+    const scheme = level.params.scheme;
+    if (scheme != .bfv and scheme != .bgv) return error.InvalidArgument;
+    // BGV ciphertexts only exist in NTT form; SEAL encrypts directly in NTT.
+    if (scheme == .bgv and !is_ntt_form) return error.InvalidArgument;
     const degree = level.params.poly_modulus_degree;
     const cms = level.params.coeff_modulus.len;
     const key_cms = key_data.params.coeff_modulus.len;
@@ -285,10 +297,16 @@ pub fn encryptZeroAsymmetric(
         defer allocator.free(e);
         for (0..cms) |i| {
             const q = moduli[i];
+            const t_mod_q = level.params.plain_modulus.value % q;
             if (is_ntt_form) ntt.forward(&level.ntt_tables[i], e[i * degree ..][0..degree]);
             const out = ct.poly(k)[i * degree ..][0..degree];
             for (0..degree) |c| {
-                out[c] = mod_arith.addMod(out[c], e[i * degree + c], q);
+                // BGV uses p * e as the error term; BFV uses e directly.
+                const noise = if (scheme == .bgv)
+                    mod_arith.multiplyMod(e[i * degree + c], t_mod_q, q)
+                else
+                    e[i * degree + c];
+                out[c] = mod_arith.addMod(out[c], noise, q);
             }
         }
     }
@@ -396,6 +414,124 @@ pub fn decryptBfv(
         try views.RnsView.init(phase, degree),
         try views.PolyView.init(plain.data, degree),
     );
+
+    var significant = degree;
+    while (significant > 0 and plain.data[significant - 1] == 0) significant -= 1;
+    try plain.resize(@max(significant, 1));
+    return plain;
+}
+
+/// Computes the BGV phase polynomial `c_0 + sum_{k>=1} c_k * s^k` in NTT
+/// form, one RNS component per modulus, with length `N * cms`. BGV
+/// ciphertexts and secret keys are already in NTT form, so no transforms are
+/// applied here.
+pub fn computePhaseBgv(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    secret_key: *const keys.SecretKey,
+) errors.Error![]u64 {
+    const key_data = try validateSecretKey(ctx, secret_key);
+    if (!ctx.parametersSet()) return error.InvalidArgument;
+    const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
+    if (level.params.scheme != .bgv or !ct.is_ntt_form or ct.size < 2) {
+        return error.InvalidArgument;
+    }
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    const key_cms = key_data.params.coeff_modulus.len;
+    if (ct.size > limits.max_ciphertext_size or cms == 0 or cms > key_cms or
+        ct.poly_modulus_degree != degree or ct.coeff_modulus_size != cms)
+    {
+        return error.InvalidArgument;
+    }
+
+    var moduli_buf: [limits.max_coeff_mod_count]u64 = undefined;
+    const moduli = levelModuli(level, &moduli_buf);
+    const total = try totalWords(1, degree, cms);
+
+    const phase = try allocator.alloc(u64, total);
+    errdefer allocator.free(phase);
+    const acc = try allocator.alloc(u64, total);
+    defer allocator.free(acc);
+    const power = try allocator.alloc(u64, total);
+    defer allocator.free(power);
+    @memset(acc, 0);
+    for (0..cms) |i| {
+        @memcpy(power[i * degree ..][0..degree], secret_key.data[i * degree ..][0..degree]);
+    }
+
+    var k: usize = 1;
+    while (k < ct.size) : (k += 1) {
+        const component = ct.polyConst(k);
+        for (0..cms) |i| {
+            const q = moduli[i];
+            const acc_block = acc[i * degree ..][0..degree];
+            const power_block = power[i * degree ..][0..degree];
+            const component_block = component[i * degree ..][0..degree];
+            for (0..degree) |c| {
+                const product = mod_arith.multiplyMod(component_block[c], power_block[c], q);
+                acc_block[c] = mod_arith.addMod(acc_block[c], product, q);
+            }
+        }
+        if (k + 1 < ct.size) {
+            for (0..cms) |i| {
+                const q = moduli[i];
+                const power_block = power[i * degree ..][0..degree];
+                const sk_block = secret_key.data[i * degree ..][0..degree];
+                for (0..degree) |c| {
+                    power_block[c] = mod_arith.multiplyMod(power_block[c], sk_block[c], q);
+                }
+            }
+        }
+    }
+
+    for (0..cms) |i| {
+        const q = moduli[i];
+        const phase_block = phase[i * degree ..][0..degree];
+        const acc_block = acc[i * degree ..][0..degree];
+        const c0 = ct.polyConst(0)[i * degree ..][0..degree];
+        for (0..degree) |c| {
+            phase_block[c] = mod_arith.addMod(acc_block[c], c0[c], q);
+        }
+    }
+    return phase;
+}
+
+/// BGV decryption: inverse-NTT the NTT-form phase, convert exactly from base
+/// `q` to `t` with `RnsTool.decryptModt`, and undo any correction factor.
+pub fn decryptBgv(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    secret_key: *const keys.SecretKey,
+) errors.Error!plaintext.Plaintext {
+    const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
+    if (!ct.is_ntt_form) return error.InvalidArgument;
+    const phase = try computePhaseBgv(allocator, ctx, ct, secret_key);
+    defer allocator.free(phase);
+
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    for (0..cms) |i| {
+        ntt.inverse(&level.ntt_tables[i], phase[i * degree ..][0..degree]);
+    }
+
+    var plain = try plaintext.Plaintext.init(allocator);
+    errdefer plain.deinit();
+    try plain.resize(degree);
+    try level.rns_tool.decryptModt(
+        try views.RnsView.init(phase, degree),
+        try views.PolyView.init(plain.data, degree),
+    );
+
+    if (ct.correction_factor != 1) {
+        const t = level.params.plain_modulus.value;
+        const fix = mod_arith.tryInvert(ct.correction_factor % t, t) orelse return error.InvalidArgument;
+        for (plain.data) |*value| {
+            value.* = mod_arith.multiplyMod(value.*, fix, t);
+        }
+    }
 
     var significant = degree;
     while (significant > 0 and plain.data[significant - 1] == 0) significant -= 1;
@@ -544,6 +680,17 @@ fn testContext(allocator: std.mem.Allocator) !context.SealContext {
     return context.SealContext.init(allocator, &parms, true, .tc128);
 }
 
+fn bgvTestContext(allocator: std.mem.Allocator) !context.SealContext {
+    var parms = try @import("../params.zig").EncryptionParameters.init(allocator, .bgv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(2048);
+    const mods = try @import("../modulus.zig").CoeffModulus.create(allocator, 2048, &.{ 27, 27 });
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(65537);
+    return context.SealContext.init(allocator, &parms, true, .tc128);
+}
+
 fn makeSecretKey(
     allocator: std.mem.Allocator,
     ctx: *const context.SealContext,
@@ -621,6 +768,63 @@ test "symmetric and asymmetric zero encryption decrypt to zero" {
     var asym = try encryptZeroAsymmetric(allocator, &ctx, ctx.firstParmsId(), false, &pk, .{ 3, 4, 5, 6, 7, 8, 9, 10 });
     defer asym.deinit();
     var asym_plain = try decryptBfv(allocator, &ctx, &asym, &sk);
+    defer asym_plain.deinit();
+    try std.testing.expectEqual(@as(usize, 1), asym_plain.coeff_count);
+    try std.testing.expectEqual(@as(u64, 0), asym_plain.data[0]);
+}
+
+test "BGV zero encryption requires NTT form and decrypts to zero" {
+    const allocator = std.testing.allocator;
+    var ctx = try bgvTestContext(allocator);
+    defer ctx.deinit();
+    const seed: random.Seed = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+
+    var sk = try makeSecretKey(allocator, &ctx, seed);
+    defer sk.deinit();
+
+    try std.testing.expectError(
+        error.InvalidArgument,
+        encryptZeroSymmetric(allocator, &ctx, ctx.firstParmsId(), false, &sk, seed),
+    );
+
+    var sym = try encryptZeroSymmetric(allocator, &ctx, ctx.firstParmsId(), true, &sk, .{ 9, 9, 9, 9, 9, 9, 9, 9 });
+    defer sym.deinit();
+    try std.testing.expect(sym.is_ntt_form);
+    try std.testing.expectEqualSlices(u64, &ctx.firstParmsId(), &sym.parms_id);
+
+    var sym_plain = try decryptBgv(allocator, &ctx, &sym, &sk);
+    defer sym_plain.deinit();
+    try std.testing.expectEqual(@as(usize, 1), sym_plain.coeff_count);
+    try std.testing.expectEqual(@as(u64, 0), sym_plain.data[0]);
+
+    const pk_ct = try encryptZeroSymmetric(
+        allocator,
+        &ctx,
+        ctx.keyParmsId(),
+        true,
+        &sk,
+        .{ 2, 3, 4, 5, 6, 7, 8, 9 },
+    );
+    var pk = keys.PublicKey{ .allocator = allocator, .ct = pk_ct };
+    defer pk.deinit();
+
+    try std.testing.expectError(
+        error.InvalidArgument,
+        encryptZeroAsymmetric(allocator, &ctx, ctx.firstParmsId(), false, &pk, seed),
+    );
+
+    var asym = try encryptZeroAsymmetric(
+        allocator,
+        &ctx,
+        ctx.firstParmsId(),
+        true,
+        &pk,
+        .{ 3, 4, 5, 6, 7, 8, 9, 10 },
+    );
+    defer asym.deinit();
+    try std.testing.expect(asym.is_ntt_form);
+
+    var asym_plain = try decryptBgv(allocator, &ctx, &asym, &sk);
     defer asym_plain.deinit();
     try std.testing.expectEqual(@as(usize, 1), asym_plain.coeff_count);
     try std.testing.expectEqual(@as(u64, 0), asym_plain.data[0]);

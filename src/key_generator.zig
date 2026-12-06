@@ -1,4 +1,4 @@
-//! BFV key generation: ternary secret key in NTT form, public key, and
+//! BFV/BGV key generation: ternary secret key in NTT form, public key, and
 //! relinearization keys. These mirror SEAL `KeyGenerator`, but draw all
 //! randomness from a caller-supplied Blake2xb seed stream.
 
@@ -26,7 +26,9 @@ pub const KeyGenerator = struct {
     ) errors.Error!KeyGenerator {
         if (!ctx.parametersSet()) return error.InvalidArgument;
         const key_data = ctx.keyContextData();
-        if (key_data.params.scheme != .bfv) return error.InvalidArgument;
+        if (key_data.params.scheme != .bfv and key_data.params.scheme != .bgv) {
+            return error.InvalidArgument;
+        }
         const degree = key_data.params.poly_modulus_degree;
         const cms = key_data.params.coeff_modulus.len;
         if (degree == 0 or cms == 0) return error.InvalidArgument;

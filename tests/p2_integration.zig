@@ -267,3 +267,382 @@ test "P2 loaders reject truncated JSON" {
     try std.testing.expectError(error.InvalidArgument, p2.loadBgvBasic(allocator, "[]"));
     try std.testing.expectError(error.InvalidArgument, p2.loadBgvBasic(allocator, "{\"seal_commit\":\"abc\"}"));
 }
+
+const BgvFixture = struct {
+    parms: seal.params.EncryptionParameters,
+    ctx: seal.context.SealContext,
+
+    fn deinit(self: *BgvFixture) void {
+        self.ctx.deinit();
+        self.parms.deinit();
+    }
+};
+
+fn bgvFixture(
+    allocator: std.mem.Allocator,
+    degree: usize,
+    coeff_modulus: []const seal.modulus.Modulus,
+    plain_modulus: u64,
+) !BgvFixture {
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bgv);
+    errdefer parms.deinit();
+    try parms.setPolyModulusDegree(degree);
+    try parms.setCoeffModulus(coeff_modulus);
+    try parms.setPlainModulus(plain_modulus);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    errdefer ctx.deinit();
+    return .{ .parms = parms, .ctx = ctx };
+}
+
+fn bgvFixtureBits(
+    allocator: std.mem.Allocator,
+    degree: usize,
+    coeff_bits: []const u8,
+    plain_modulus: u64,
+) !BgvFixture {
+    const mods = try seal.modulus.CoeffModulus.create(allocator, degree, coeff_bits);
+    defer allocator.free(mods);
+    return bgvFixture(allocator, degree, mods, plain_modulus);
+}
+
+fn bgvFixtureModuli(
+    allocator: std.mem.Allocator,
+    degree: usize,
+    coeff_modulus: []const u64,
+    plain_modulus: u64,
+) !BgvFixture {
+    const mods = try allocator.alloc(seal.modulus.Modulus, coeff_modulus.len);
+    defer allocator.free(mods);
+    for (coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    return bgvFixture(allocator, degree, mods, plain_modulus);
+}
+
+fn fillTestPlaintext(plain: *seal.plaintext.Plaintext, plain_modulus: u64) !void {
+    const degree = plain.data.len;
+    for (plain.data, 0..) |*value, i| value.* = (i * 7 + 3) % plain_modulus;
+    plain.data[0] = 0;
+    plain.data[1] = 1;
+    plain.data[2] = plain_modulus / 2;
+    plain.data[3] = plain_modulus - 1;
+    plain.data[degree - 1] = plain_modulus - 1;
+}
+
+test "P2 BGV modswitch KAT ciphertext roundtrips and rejects invalid correction factors" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvModswitch(allocator, @embedFile("kat/p2_bgv_modswitch.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var switched = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.switched);
+    defer switched.deinit();
+    try std.testing.expectEqual(raw.correction_factor_switched, switched.correction_factor);
+
+    const buffer = try allocator.alloc(u8, switched.saveSize());
+    defer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try switched.save(&writer);
+    try std.testing.expectEqualSlices(u8, raw.switched, buffer);
+
+    // The correction factor sits after the header, parms_id, form byte, size,
+    // degree, coeff modulus size, and scale.
+    var mutated = try allocator.dupe(u8, raw.switched);
+    defer allocator.free(mutated);
+    std.mem.writeInt(u64, mutated[81..][0..8], 0, .little);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, mutated),
+    );
+    std.mem.writeInt(u64, mutated[81..][0..8], raw.plain_modulus, .little);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, mutated),
+    );
+    std.mem.writeInt(u64, mutated[81..][0..8], raw.plain_modulus + 1, .little);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, mutated),
+    );
+}
+
+test "P2 BGV symmetric encryption roundtrip" {
+    const allocator = std.testing.allocator;
+    var fx = try bgvFixtureBits(allocator, 4096, &.{ 50, 50 }, 65537);
+    defer fx.deinit();
+
+    var keygen = try seal.key_generator.KeyGenerator.init(allocator, &fx.ctx, .{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    defer keygen.deinit();
+
+    var plain = try seal.plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(4096);
+    try fillTestPlaintext(&plain, 65537);
+
+    var enc = seal.encryptor.Encryptor.init(allocator, &fx.ctx, .{ 2, 4, 6, 8, 10, 12, 14, 16 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&plain);
+    defer ct.deinit();
+
+    try std.testing.expect(ct.is_ntt_form);
+    try std.testing.expectEqual(@as(u64, 1), ct.correction_factor);
+    try std.testing.expectEqualSlices(u64, &fx.ctx.firstParmsId(), &ct.parms_id);
+    try std.testing.expectEqual(fx.ctx.firstContextData().params.coeff_modulus.len, ct.coeff_modulus_size);
+
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, keygen.secretKey());
+    var decrypted = try dec.decrypt(&ct);
+    defer decrypted.deinit();
+    try std.testing.expectEqual(plain.coeff_count, decrypted.coeff_count);
+    try std.testing.expectEqualSlices(u64, plain.data, decrypted.data);
+}
+
+test "P2 BGV public key encryption roundtrip" {
+    const allocator = std.testing.allocator;
+    var fx = try bgvFixtureBits(allocator, 4096, &.{ 50, 50 }, 65537);
+    defer fx.deinit();
+
+    var keygen = try seal.key_generator.KeyGenerator.init(allocator, &fx.ctx, .{ 8, 7, 6, 5, 4, 3, 2, 1 });
+    defer keygen.deinit();
+
+    var plain = try seal.plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(4096);
+    try fillTestPlaintext(&plain, 65537);
+
+    var pk = try keygen.createPublicKey();
+    defer pk.deinit();
+
+    var enc = seal.encryptor.Encryptor.init(allocator, &fx.ctx, .{ 9, 10, 11, 12, 13, 14, 15, 16 });
+    defer enc.deinit();
+    enc.setPublicKey(&pk);
+    var ct = try enc.encrypt(&plain);
+    defer ct.deinit();
+
+    try std.testing.expect(ct.is_ntt_form);
+    try std.testing.expectEqual(@as(u64, 1), ct.correction_factor);
+    try std.testing.expectEqualSlices(u64, &fx.ctx.firstParmsId(), &ct.parms_id);
+    // Asymmetric BGV encryption is generated at the key level and switched
+    // down to the first data level.
+    try std.testing.expectEqual(fx.ctx.firstContextData().params.coeff_modulus.len, ct.coeff_modulus_size);
+
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, keygen.secretKey());
+    var decrypted = try dec.decrypt(&ct);
+    defer decrypted.deinit();
+    try std.testing.expectEqualSlices(u64, plain.data, decrypted.data);
+
+    var relin = try keygen.createRelinKeys();
+    defer relin.deinit();
+    try std.testing.expectEqual(@as(usize, 1), relin.inner.keys.len);
+    try std.testing.expectEqual(fx.ctx.firstContextData().params.coeff_modulus.len, relin.inner.keys[0].len);
+    try std.testing.expect(relin.inner.keys[0][0].ct.is_ntt_form);
+    try std.testing.expectEqualSlices(u64, &fx.ctx.keyParmsId(), &relin.inner.parms_id);
+}
+
+test "P2 BGV basic KAT decryption and noise budget" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvBasic(allocator, @embedFile("kat/p2_bgv_basic.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &fx.ctx, raw.secret_key);
+    defer secret.deinit();
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ct.deinit();
+    var expected = try seal.plaintext.Plaintext.load(allocator, &fx.ctx, raw.decrypted_plaintext);
+    defer expected.deinit();
+
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, &secret);
+    var actual = try dec.decrypt(&ct);
+    defer actual.deinit();
+    try std.testing.expectEqual(expected.coeff_count, actual.coeff_count);
+    try std.testing.expectEqualSlices(u64, expected.data, actual.data);
+
+    const buffer = try allocator.alloc(u8, actual.saveSize());
+    defer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try actual.save(&writer);
+    try std.testing.expectEqualSlices(u8, raw.decrypted_plaintext, buffer);
+
+    try std.testing.expectEqual(@as(u32, 29), raw.noise_budget);
+    try std.testing.expectEqual(raw.noise_budget, try dec.invariantNoiseBudget(&ct));
+}
+
+test "P2 BGV modswitch KAT decryption and noise budget" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvModswitch(allocator, @embedFile("kat/p2_bgv_modswitch.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &fx.ctx, raw.secret_key);
+    defer secret.deinit();
+    var switched = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.switched);
+    defer switched.deinit();
+    var expected = try seal.plaintext.Plaintext.load(allocator, &fx.ctx, raw.decrypted_switched_plaintext);
+    defer expected.deinit();
+
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, &secret);
+    var actual = try dec.decrypt(&switched);
+    defer actual.deinit();
+    try std.testing.expectEqual(expected.coeff_count, actual.coeff_count);
+    try std.testing.expectEqualSlices(u64, expected.data, actual.data);
+
+    try std.testing.expectEqual(@as(u32, 36), raw.noise_budget_switched);
+    try std.testing.expectEqual(raw.noise_budget_switched, try dec.invariantNoiseBudget(&switched));
+}
+
+test "P2 BGV negative paths" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvBasic(allocator, @embedFile("kat/p2_bgv_basic.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &fx.ctx, raw.secret_key);
+    defer secret.deinit();
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ct.deinit();
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    defer evaluator.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, &secret);
+
+    // BGV decryption and noise estimation require NTT form.
+    var coefficient_ct = try evaluator.transformFromNtt(&ct);
+    defer coefficient_ct.deinit();
+    try std.testing.expect(!coefficient_ct.is_ntt_form);
+    try std.testing.expectError(error.InvalidArgument, dec.decrypt(&coefficient_ct));
+    try std.testing.expectError(error.InvalidArgument, dec.invariantNoiseBudget(&coefficient_ct));
+
+    // BGV encryption rejects an NTT-form plaintext.
+    var ntt_plain = try seal.plaintext.Plaintext.init(allocator);
+    defer ntt_plain.deinit();
+    try ntt_plain.resize(4);
+    ntt_plain.parms_id = fx.ctx.firstParmsId();
+    var enc = seal.encryptor.Encryptor.init(allocator, &fx.ctx, .{ 1, 1, 1, 1, 1, 1, 1, 1 });
+    defer enc.deinit();
+    enc.setSecretKey(&secret);
+    try std.testing.expectError(error.InvalidArgument, enc.encryptSymmetric(&ntt_plain));
+
+    // P1 regression: BFV noise estimation rejects NTT-form ciphertexts.
+    var bfv_parms = try seal.params.EncryptionParameters.init(allocator, .bfv);
+    defer bfv_parms.deinit();
+    try bfv_parms.setPolyModulusDegree(2048);
+    const bfv_mods = try seal.modulus.CoeffModulus.create(allocator, 2048, &.{ 27, 27 });
+    defer allocator.free(bfv_mods);
+    try bfv_parms.setCoeffModulus(bfv_mods);
+    try bfv_parms.setPlainModulus(65537);
+    var bfv_ctx = try seal.context.SealContext.init(allocator, &bfv_parms, true, .tc128);
+    defer bfv_ctx.deinit();
+
+    var bfv_keygen = try seal.key_generator.KeyGenerator.init(allocator, &bfv_ctx, .{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    defer bfv_keygen.deinit();
+    var bfv_plain = try seal.plaintext.Plaintext.init(allocator);
+    defer bfv_plain.deinit();
+    try bfv_plain.resize(4);
+    bfv_plain.data[0] = 5;
+
+    var bfv_enc = seal.encryptor.Encryptor.init(allocator, &bfv_ctx, .{ 2, 4, 6, 8, 10, 12, 14, 16 });
+    defer bfv_enc.deinit();
+    bfv_enc.setSecretKey(bfv_keygen.secretKey());
+    var bfv_ct = try bfv_enc.encryptSymmetric(&bfv_plain);
+    defer bfv_ct.deinit();
+
+    var bfv_evaluator = seal.evaluator.Evaluator.init(allocator, &bfv_ctx);
+    defer bfv_evaluator.deinit();
+    var bfv_ntt_ct = try bfv_evaluator.transformToNtt(&bfv_ct);
+    defer bfv_ntt_ct.deinit();
+
+    var bfv_dec = seal.decryptor.Decryptor.init(allocator, &bfv_ctx, bfv_keygen.secretKey());
+    try std.testing.expectError(error.InvalidArgument, bfv_dec.invariantNoiseBudget(&bfv_ntt_ct));
+    try std.testing.expectError(error.InvalidArgument, bfv_dec.decrypt(&bfv_ntt_ct));
+}
+
+test "P2 computePhaseBgv returns the NTT phase of c0 only" {
+    const allocator = std.testing.allocator;
+    var fx = try bgvFixtureModuli(allocator, 1024, &.{40961}, 12289);
+    defer fx.deinit();
+
+    const level = fx.ctx.firstContextData();
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    const q = level.params.coeff_modulus[0].value;
+    const t = level.params.plain_modulus.value;
+
+    var plain = try seal.plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(5);
+    plain.data[0] = 0;
+    plain.data[1] = 1;
+    plain.data[2] = (t - 1) / 2;
+    plain.data[3] = (t + 1) / 2;
+    plain.data[4] = t - 1;
+
+    const lifted = try seal.bgv.liftPlaintext(allocator, level, &plain);
+    defer allocator.free(lifted);
+    try std.testing.expectEqual(@as(u64, 0), lifted[0]);
+    try std.testing.expectEqual(@as(u64, 1), lifted[1]);
+    try std.testing.expectEqual((t - 1) / 2, lifted[2]);
+    try std.testing.expectEqual(q - (t - 1) / 2, lifted[3]);
+    try std.testing.expectEqual(q - 1, lifted[4]);
+
+    var ct = try seal.ciphertext.Ciphertext.init(allocator);
+    defer ct.deinit();
+    try ct.resize(&fx.ctx, fx.ctx.firstParmsId(), 2);
+    ct.is_ntt_form = true;
+    @memcpy(ct.poly(0), lifted);
+    for (0..cms) |i| {
+        seal.core.ntt.forward(&level.ntt_tables[i], ct.poly(0)[i * degree ..][0..degree]);
+    }
+
+    var keygen = try seal.key_generator.KeyGenerator.init(allocator, &fx.ctx, .{ 3, 1, 4, 1, 5, 9, 2, 6 });
+    defer keygen.deinit();
+
+    const phase = try seal.core.rlwe.computePhaseBgv(allocator, &fx.ctx, &ct, keygen.secretKey());
+    defer allocator.free(phase);
+    try std.testing.expectEqual(degree * cms, phase.len);
+
+    for (0..cms) |i| {
+        seal.core.ntt.inverse(&level.ntt_tables[i], phase[i * degree ..][0..degree]);
+    }
+    try std.testing.expectEqualSlices(u64, lifted, phase);
+}
+
+test "P2 BGV t-scaled noise cancels modulo t" {
+    const allocator = std.testing.allocator;
+    var fx = try bgvFixtureBits(allocator, 4096, &.{ 50, 50 }, 65537);
+    defer fx.deinit();
+
+    var keygen = try seal.key_generator.KeyGenerator.init(allocator, &fx.ctx, .{ 6, 5, 4, 3, 2, 1, 0, 9 });
+    defer keygen.deinit();
+
+    var plain = try seal.plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(4096);
+    try fillTestPlaintext(&plain, 65537);
+
+    var enc = seal.encryptor.Encryptor.init(allocator, &fx.ctx, .{ 0, 1, 2, 3, 4, 5, 6, 7 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&plain);
+    defer ct.deinit();
+
+    const level = fx.ctx.firstContextData();
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    const phase = try seal.core.rlwe.computePhaseBgv(allocator, &fx.ctx, &ct, keygen.secretKey());
+    defer allocator.free(phase);
+    try std.testing.expectEqual(degree * cms, phase.len);
+
+    for (0..cms) |i| {
+        seal.core.ntt.inverse(&level.ntt_tables[i], phase[i * degree ..][0..degree]);
+    }
+    const decrypted = try allocator.alloc(u64, degree);
+    defer allocator.free(decrypted);
+    try level.rns_tool.decryptModt(
+        try seal.core.views.RnsView.init(phase, degree),
+        try seal.core.views.PolyView.init(decrypted, degree),
+    );
+    try std.testing.expectEqualSlices(u64, plain.data, decrypted);
+}

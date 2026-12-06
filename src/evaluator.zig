@@ -9,6 +9,7 @@ const ciphertext = @import("ciphertext.zig");
 const plaintext = @import("plaintext.zig");
 const keys = @import("keys.zig");
 const bfv = @import("schemes/bfv.zig");
+const ntt_form = @import("schemes/ntt_form.zig");
 
 pub const Evaluator = struct {
     allocator: std.mem.Allocator,
@@ -103,14 +104,14 @@ pub const Evaluator = struct {
         self: *const Evaluator,
         ct: *const ciphertext.Ciphertext,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.transformToNtt(self.allocator, self.ctx, ct);
+        return ntt_form.transformToNtt(self.allocator, self.ctx, ct);
     }
 
     pub fn transformFromNtt(
         self: *const Evaluator,
         ct: *const ciphertext.Ciphertext,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.transformFromNtt(self.allocator, self.ctx, ct);
+        return ntt_form.transformFromNtt(self.allocator, self.ctx, ct);
     }
 
     pub fn modSwitchToNext(

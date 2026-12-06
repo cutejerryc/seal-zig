@@ -1,6 +1,6 @@
-//! BFV `Encryptor`: public-key encryption (with the SEAL key-level
+//! BFV/BGV `Encryptor`: public-key encryption (with the SEAL key-level
 //! encrypt-then-modswitch path) and symmetric encryption, followed by the
-//! BFV plaintext scaling variant.
+//! scheme-specific plaintext addition (BFV scaling or BGV lift).
 
 const std = @import("std");
 const errors = @import("errors.zig");
@@ -12,6 +12,7 @@ const keys = @import("keys.zig");
 const rlwe = @import("core/rlwe.zig");
 const views = @import("core/views.zig");
 const mod_arith = @import("core/mod_arith.zig");
+const bgv = @import("schemes/bgv.zig");
 
 pub const Encryptor = struct {
     allocator: std.mem.Allocator,
@@ -62,13 +63,20 @@ pub const Encryptor = struct {
 
     fn encryptZeroInternal(self: *Encryptor, is_asymmetric: bool) errors.Error!ciphertext.Ciphertext {
         const first = self.ctx.firstContextData();
+        const scheme = first.params.scheme;
+        // BGV ciphertexts are always in NTT form; BFV encryption is not.
+        const is_ntt_form = scheme == .bgv;
+        if (scheme != .bfv and scheme != .bgv) return error.InvalidArgument;
+
         if (!is_asymmetric) {
             const sk = self.secret_key orelse return error.InvalidState;
+            // Symmetric BGV encryption is generated directly at the first
+            // data level; no modulus switching is needed.
             return rlwe.encryptZeroSymmetric(
                 self.allocator,
                 self.ctx,
                 first.parms_id,
-                false,
+                is_ntt_form,
                 sk,
                 self.nextSeed(),
             );
@@ -81,17 +89,19 @@ pub const Encryptor = struct {
                 self.allocator,
                 self.ctx,
                 first.parms_id,
-                false,
+                is_ntt_form,
                 pk,
                 self.nextSeed(),
             );
         }
 
+        // Asymmetric encryption is generated at the key level and switched
+        // down to the first data level.
         var temp = try rlwe.encryptZeroAsymmetric(
             self.allocator,
             self.ctx,
             key_data.parms_id,
-            false,
+            is_ntt_form,
             pk,
             self.nextSeed(),
         );
@@ -102,12 +112,20 @@ pub const Encryptor = struct {
         try destination.resize(self.ctx, first.parms_id, 2);
         const degree = first.params.poly_modulus_degree;
         for (0..2) |k| {
-            key_data.rns_tool.divideAndRoundQLast(
-                try views.RnsView.init(temp.poly(k), degree),
-                try views.RnsView.init(destination.poly(k), degree),
-            );
+            if (scheme == .bgv) {
+                try key_data.rns_tool.modTAndDivideQLastNtt(
+                    try views.RnsView.init(temp.poly(k), degree),
+                    key_data.ntt_tables,
+                    try views.RnsView.init(destination.poly(k), degree),
+                );
+            } else {
+                key_data.rns_tool.divideAndRoundQLast(
+                    try views.RnsView.init(temp.poly(k), degree),
+                    try views.RnsView.init(destination.poly(k), degree),
+                );
+            }
         }
-        destination.is_ntt_form = false;
+        destination.is_ntt_form = is_ntt_form;
         destination.scale = temp.scale;
         destination.correction_factor = temp.correction_factor;
         return destination;
@@ -144,6 +162,19 @@ pub const Encryptor = struct {
         }
     }
 
+    fn addPlaintextForScheme(
+        self: *Encryptor,
+        level: *const context.ContextData,
+        ct: *ciphertext.Ciphertext,
+        plain: *const plaintext.Plaintext,
+    ) errors.Error!void {
+        switch (level.params.scheme) {
+            .bfv => try addPlaintext(level, ct, plain),
+            .bgv => try bgv.addPlaintext(self.allocator, level, plain, ct),
+            else => return error.InvalidArgument,
+        }
+    }
+
     pub fn encrypt(
         self: *Encryptor,
         plain: *const plaintext.Plaintext,
@@ -152,7 +183,7 @@ pub const Encryptor = struct {
         if (self.public_key == null) return error.InvalidState;
         var ct = try self.encryptZeroInternal(true);
         errdefer ct.deinit();
-        try addPlaintext(level, &ct, plain);
+        try self.addPlaintextForScheme(level, &ct, plain);
         return ct;
     }
 
@@ -164,7 +195,7 @@ pub const Encryptor = struct {
         if (self.secret_key == null) return error.InvalidState;
         var ct = try self.encryptZeroInternal(false);
         errdefer ct.deinit();
-        try addPlaintext(level, &ct, plain);
+        try self.addPlaintextForScheme(level, &ct, plain);
         return ct;
     }
 };

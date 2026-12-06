@@ -1,4 +1,4 @@
-//! BFV `Decryptor`: decryption and the invariant noise budget, following
+//! BFV/BGV `Decryptor`: decryption and the invariant noise budget, following
 //! SEAL `Decryptor::invariant_noise_budget`.
 
 const std = @import("std");
@@ -8,6 +8,7 @@ const ciphertext = @import("ciphertext.zig");
 const plaintext = @import("plaintext.zig");
 const keys = @import("keys.zig");
 const rlwe = @import("core/rlwe.zig");
+const ntt = @import("core/ntt.zig");
 const uint = @import("core/uint.zig");
 const mod_arith = @import("core/mod_arith.zig");
 
@@ -32,30 +33,62 @@ pub const Decryptor = struct {
         self: *const Decryptor,
         ct: *const ciphertext.Ciphertext,
     ) errors.Error!plaintext.Plaintext {
-        return rlwe.decryptBfv(self.allocator, self.ctx, ct, self.secret_key);
+        if (!self.ctx.parametersSet()) return error.InvalidArgument;
+        const scheme = self.ctx.keyContextData().params.scheme;
+        if (scheme == .bfv) return rlwe.decryptBfv(self.allocator, self.ctx, ct, self.secret_key);
+        if (scheme == .bgv) return rlwe.decryptBgv(self.allocator, self.ctx, ct, self.secret_key);
+        return error.InvalidArgument;
     }
 
-    /// SEAL BFV noise budget: multiply the phase by `t`, CRT-compose each
-    /// coefficient modulo the total coefficient modulus, take the largest
-    /// centered absolute value, and subtract its bit count from the total
-    /// modulus bit count.
+    /// SEAL invariant noise budget. The phase is put into coefficient form,
+    /// CRT-composed per coefficient modulo the total coefficient modulus, the
+    /// largest centered absolute value is taken, and its bit count is
+    /// subtracted from the total modulus bit count. BFV scales the phase by
+    /// `t` first; BGV uses it directly.
     pub fn invariantNoiseBudget(
         self: *const Decryptor,
         ct: *const ciphertext.Ciphertext,
     ) errors.Error!u32 {
+        if (!self.ctx.parametersSet()) return error.InvalidArgument;
         const level = self.ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
-        const phase = try rlwe.computePhaseBfv(self.allocator, self.ctx, ct, self.secret_key);
-        defer self.allocator.free(phase);
-
         const degree = level.params.poly_modulus_degree;
         const cms = level.params.coeff_modulus.len;
-        const t = level.params.plain_modulus.value;
-        for (0..cms) |i| {
-            const q = level.params.coeff_modulus[i].value;
-            for (phase[i * degree ..][0..degree]) |*value| {
-                value.* = mod_arith.multiplyMod(value.*, t % q, q);
-            }
-        }
+        const scheme = self.ctx.keyContextData().params.scheme;
+
+        const phase = switch (scheme) {
+            .bfv => blk: {
+                const values = try rlwe.computePhaseBfv(self.allocator, self.ctx, ct, self.secret_key);
+                const t = level.params.plain_modulus.value;
+                for (0..cms) |i| {
+                    const q = level.params.coeff_modulus[i].value;
+                    for (values[i * degree ..][0..degree]) |*value| {
+                        value.* = mod_arith.multiplyMod(value.*, t % q, q);
+                    }
+                }
+                break :blk values;
+            },
+            .bgv => blk: {
+                const values = try rlwe.computePhaseBgv(self.allocator, self.ctx, ct, self.secret_key);
+                for (0..cms) |i| {
+                    ntt.inverse(&level.ntt_tables[i], values[i * degree ..][0..degree]);
+                }
+                break :blk values;
+            },
+            else => return error.InvalidArgument,
+        };
+        defer self.allocator.free(phase);
+
+        return self.noiseBudgetFromPhase(level, phase);
+    }
+
+    /// Computes the invariant noise budget from a coefficient-form phase.
+    fn noiseBudgetFromPhase(
+        self: *const Decryptor,
+        level: *const context.ContextData,
+        phase: []const u64,
+    ) errors.Error!u32 {
+        const degree = level.params.poly_modulus_degree;
+        const cms = level.params.coeff_modulus.len;
 
         const base = level.rns_tool.baseQ();
         const limbs = base.limb_count;

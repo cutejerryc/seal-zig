@@ -17,6 +17,7 @@ const ntt = @import("../core/ntt.zig");
 const views = @import("../core/views.zig");
 const rlwe = @import("../core/rlwe.zig");
 const mod_arith = @import("../core/mod_arith.zig");
+const ntt_form = @import("ntt_form.zig");
 
 fn validate(
     ctx: *const context.SealContext,
@@ -504,44 +505,24 @@ pub fn multiplyPlain(
     return result;
 }
 
+/// Thin wrapper over the scheme-generic transform, preserving the P1 BFV
+/// API and bytes.
 pub fn transformToNtt(
     allocator: std.mem.Allocator,
     ctx: *const context.SealContext,
     ct: *const ciphertext.Ciphertext,
 ) errors.Error!ciphertext.Ciphertext {
-    const level = try validate(ctx, ct);
-    if (ct.is_ntt_form) return error.InvalidState;
-    const degree = level.params.poly_modulus_degree;
-    const cms = level.params.coeff_modulus.len;
-
-    var result = try ct.clone(allocator);
-    errdefer result.deinit();
-    for (0..result.size) |k| {
-        const poly = result.poly(k);
-        for (0..cms) |i| ntt.forward(&level.ntt_tables[i], poly[i * degree ..][0..degree]);
-    }
-    result.is_ntt_form = true;
-    return result;
+    return ntt_form.transformToNtt(allocator, ctx, ct);
 }
 
+/// Thin wrapper over the scheme-generic transform, preserving the P1 BFV
+/// API and bytes.
 pub fn transformFromNtt(
     allocator: std.mem.Allocator,
     ctx: *const context.SealContext,
     ct: *const ciphertext.Ciphertext,
 ) errors.Error!ciphertext.Ciphertext {
-    const level = try validate(ctx, ct);
-    if (!ct.is_ntt_form) return error.InvalidState;
-    const degree = level.params.poly_modulus_degree;
-    const cms = level.params.coeff_modulus.len;
-
-    var result = try ct.clone(allocator);
-    errdefer result.deinit();
-    for (0..result.size) |k| {
-        const poly = result.poly(k);
-        for (0..cms) |i| ntt.inverse(&level.ntt_tables[i], poly[i * degree ..][0..degree]);
-    }
-    result.is_ntt_form = false;
-    return result;
+    return ntt_form.transformFromNtt(allocator, ctx, ct);
 }
 
 pub fn modSwitchToNext(
