@@ -504,7 +504,7 @@ git commit -am "feat: add BGV encryption, decryption and noise budget"
 
 **Files:**
 - Modify: `src/schemes/bgv.zig`, `src/evaluator.zig`
-- Test: `src/schemes/bgv.zig`, `src/evaluator.zig`
+- Test: `src/schemes/bgv.zig`, `src/evaluator.zig`, `tests/p2_integration.zig`（修改，追加 KAT 测试；复用 Task 1 loader）
 
 **Interfaces:**
 ```zig
@@ -529,7 +529,9 @@ pub fn multiplyPolyScalarBalanced(allocator, level, poly: []const u64, e: u64) e
 - `addMany`：从左到右顺序 `add`，与 SEAL 一致；空输入返回 `InvalidArgument`（SEAL 要求至少一个）。
 - `balanceCorrectionFactors` 精确复刻 SEAL：
   - `ratio = cf2 * cf1^{-1} mod t`；`e1=ratio,e2=1`；Extended Euclidean 遍历，候选 `(a_mod,b_mod)` 需 `a_mod != 0 && gcd(a_mod,t)==1`；仅当 `sum_abs` 严格更小时更新；返回 `f = e1*cf1 mod t`。
-  - `cf1` 不可逆 → `InvalidArgument`。
+  - `sum_abs(x,y) = |bal(x)| + |bal(y)|`，其中 `bal(v) = v > t/2 ? v-t : v`（严格 `>`，`t` 为奇数时半值只有下侧）。
+  - `cf1`/`cf2` 必须在 `[1,t)`；`cf1` 不可逆或任一为 0 → `InvalidArgument`。
+  - 乘法路径的平衡标量判定同样是 `e > t/2`（严格）：`e > t/2` 时乘 `t-e` 再取负。
 
 **测试：**
 1. `balanceCorrectionFactors` 对 t=17 枚举 `cf1,cf2 in 1..16`：满足 `e1*cf1 ≡ e2*cf2 ≡ f`、`gcd(e1,t)=gcd(e2,t)=1`；且 `|e1_bal|+|e2_bal|` 等于暴力枚举最小值（允许并列）。
@@ -537,8 +539,9 @@ pub fn multiplyPolyScalarBalanced(allocator, level, poly: []const u64, e: u64) e
 3. `multiplyPolyScalarBalanced(e>t/2)`：`e=t-1` 时结果等于 `-poly`；`e=1` 时等于原 poly（模 q）。
 4. KAT `p2_bgv_basic.add` 字节一致；解密明文等于 KAT `decrypted_add_plaintext`。
 5. 同 cf 的 `a+b`、`a-b`、`-a` roundtrip；size 不同（2 和 3）时结果 size=3，缺失项正确。
-6. `addMany([a,b,c])` 字节等于 `add(add(a,b),c)`。
-7. 负向：parms 不同、NTT 形态不同、非 NTT BGV → `InvalidArgument`。
+6. 不同 cf 的端到端测试：把 fresh ct 的每个 poly 逐 coeff 乘 2 且 `cf=2`，`add(ct, ct2)` 结果 cf 等于平衡值（t=65537 时为 2），解密等于 `2*m mod t`；覆盖平衡缩放实际生效。
+7. `addMany([a,b,c])` 字节等于 `add(add(a,b),c)`。
+8. 负向：parms 不同、NTT 形态不同、非 NTT BGV → `InvalidArgument`；复合 t 且 cf1 不可逆 → `InvalidArgument`。
 
 - [ ] **Step 1: 写 balance 纯函数测试（失败）**
 - [ ] **Step 2: 实现 balance/scalar 平衡，跑测试**
