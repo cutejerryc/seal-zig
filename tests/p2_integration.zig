@@ -1,6 +1,7 @@
 //! P2 KAT loading tests. Later P2 tasks append functional tests to this file.
 
 const std = @import("std");
+const seal = @import("seal");
 const p2 = @import("kat/p2_loader.zig");
 
 const seal_commit = "61cc4c779e4fac2ef13f8d3daab716298d345e2e";
@@ -143,6 +144,57 @@ test "P2 BFV Galois KAT parses" {
     try std.testing.expectEqual(@as(usize, 2048), raw.decrypted_rotate_columns_slots.len);
     try std.testing.expectEqual(@as(u32, 2), raw.noise_budget_rotate_rows);
     try std.testing.expectEqual(@as(u32, 1), raw.noise_budget_rotate_columns);
+}
+
+test "P2 BGV basic KAT parms_id and params bytes match" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvBasic(allocator, @embedFile("kat/p2_bgv_basic.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bgv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| {
+        mods[i] = try seal.modulus.Modulus.init(value);
+    }
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(raw.plain_modulus);
+
+    try std.testing.expectEqualSlices(u64, &raw.parms_id, &parms.parmsId());
+
+    const buffer = try allocator.alloc(u8, parms.saveSize());
+    defer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try parms.save(&writer);
+    try std.testing.expectEqual(raw.params_bytes.len, writer.pos);
+    try std.testing.expectEqualSlices(u8, raw.params_bytes, buffer);
+}
+
+test "P2 BGV modswitch KAT first level parms_id matches" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvModswitch(allocator, @embedFile("kat/p2_bgv_modswitch.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bgv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| {
+        mods[i] = try seal.modulus.Modulus.init(value);
+    }
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(raw.plain_modulus);
+
+    try std.testing.expectEqualSlices(u64, &raw.parms_id, &parms.parmsId());
+
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+    try std.testing.expect(ctx.parametersSet());
+    try std.testing.expectEqualSlices(u64, &raw.parms_id, &ctx.keyParmsId());
+    try std.testing.expectEqualSlices(u64, &raw.first_parms_id, &ctx.firstParmsId());
 }
 
 test "P2 loaders reject truncated JSON" {

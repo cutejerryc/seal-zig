@@ -1,15 +1,20 @@
-//! `SealContext` and `ContextData` for the BFV P1 scope.
+//! `SealContext` and `ContextData` for the BFV/BGV P2 scope.
 //!
-//! The chain follows SEAL: level 0 is the full coefficient modulus (the key
-//! level), the first data level drops the last prime, and each further level
-//! drops another prime. `first_parms_id` therefore differs from `key_parms_id`
-//! whenever more than one coefficient modulus is present.
+//! BFV and BGV share the same RNS chain bookkeeping: level 0 is the full
+//! coefficient modulus (the key level), the first data level drops the last
+//! prime, and each further level drops another prime. `first_parms_id`
+//! therefore differs from `key_parms_id` whenever more than one coefficient
+//! modulus is present.
 //!
 //! BFV scaling data is computed exactly as SEAL `ContextData`:
 //! `coeff_div_plain_modulus[i] = (prod(q) / t) mod q_i`,
 //! `coeff_modulus_mod_plain_modulus = prod(q) mod t`, and
 //! `upper_half_increment[i] = (prod(q) mod t) mod q_i`.
 //! The per-prime quotient `q_i / t` is *not* what BFV uses.
+//!
+//! `using_batching` is true exactly when an NTT table for the plain modulus
+//! exists. Each context data level also owns the plain-modulus NTT table and a
+//! Galois tool for BGV batching and rotations.
 
 const std = @import("std");
 const errors = @import("errors.zig");
@@ -23,6 +28,7 @@ const ntt = @import("core/ntt.zig");
 const rns = @import("core/rns.zig");
 const rnstool = @import("core/rnstool.zig");
 const uint = @import("core/uint.zig");
+const galois = @import("galois.zig");
 
 pub const ParmsId = hash.ParmsId;
 pub const parms_id_zero: ParmsId = .{ 0, 0, 0, 0 };
@@ -62,6 +68,10 @@ pub const ContextData = struct {
     qualifiers: Qualifiers,
     chain_index: usize,
     ntt_tables: []ntt.NttTables,
+    /// Present exactly when the plain modulus admits a 2N-th root of unity;
+    /// this is what enables batching.
+    plain_ntt_tables: ?ntt.NttTables,
+    galois_tool: galois.GaloisTool,
     rns_tool: rnstool.RnsTool,
 
     /// `(prod(q) / t) mod q_i`, in coefficient-modulus order.
@@ -80,6 +90,8 @@ pub const ContextData = struct {
         a.free(self.coeff_div_plain_modulus);
         a.free(self.upper_half_increment);
         a.free(self.plain_upper_half_increment);
+        if (self.plain_ntt_tables) |*table| table.deinit();
+        self.galois_tool.deinit();
         self.rns_tool.deinit();
         for (self.ntt_tables) |*table| table.deinit();
         a.free(self.ntt_tables);
@@ -93,7 +105,7 @@ pub const ContextData = struct {
         sec_level: SecLevel,
         chain_index: usize,
     ) errors.Error!ContextData {
-        if (parms.scheme != .bfv) return error.InvalidParameters;
+        if (parms.scheme != .bfv and parms.scheme != .bgv) return error.InvalidParameters;
         const degree = parms.poly_modulus_degree;
         if (degree < limits.min_poly_modulus_degree or
             degree > limits.max_poly_modulus_degree or
@@ -195,6 +207,19 @@ pub const ContextData = struct {
             copy.deinit();
         }
 
+        // Batching needs an NTT table for the plain modulus. Allocation
+        // failure propagates, but a plain modulus with no suitable root (not
+        // prime, even, or not 1 mod 2N) only disables batching.
+        var plain_ntt_tables: ?ntt.NttTables = null;
+        plain_ntt_tables = ntt.NttTables.init(allocator, plain, degree) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        errdefer if (plain_ntt_tables) |*table| table.deinit();
+
+        var galois_tool = try galois.GaloisTool.init(allocator, degree);
+        errdefer galois_tool.deinit();
+
         return .{
             .allocator = allocator,
             .params = params_copy,
@@ -203,13 +228,15 @@ pub const ContextData = struct {
                 .parameters_set = true,
                 .using_fft = true,
                 .using_ntt = true,
-                .using_batching = plain % @as(u64, @intCast(2 * degree)) == 1,
+                .using_batching = plain_ntt_tables != null,
                 .using_fast_plain_lift = using_fast_lift,
                 .using_descending_modulus_chain = using_descending,
                 .sec_level = sec_level,
             },
             .chain_index = chain_index,
             .ntt_tables = tables,
+            .plain_ntt_tables = plain_ntt_tables,
+            .galois_tool = galois_tool,
             .rns_tool = tool,
             .coeff_div_plain_modulus = coeff_div,
             .upper_half_increment = upper_increment,
@@ -430,6 +457,143 @@ test "context builds chain for two moduli" {
         @as(u64, @intCast(@as(u128, q0) * q1 - 65537)),
         key_data.plain_upper_half_increment[0],
     );
+}
+
+test "BGV context builds plain NTT tables and batching" {
+    const allocator = std.testing.allocator;
+    var parms = try params.EncryptionParameters.init(allocator, .bgv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(4096);
+    const mods = try modulus.CoeffModulus.create(allocator, 4096, &.{ 36, 36, 36 });
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(65537);
+
+    var ctx = try SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    try std.testing.expect(ctx.parametersSet());
+    const key_data = ctx.keyContextData();
+    try std.testing.expect(key_data.qualifiers.using_batching);
+    try std.testing.expect(key_data.qualifiers.using_fft);
+    try std.testing.expect(key_data.qualifiers.using_ntt);
+    try std.testing.expect(key_data.qualifiers.using_fast_plain_lift);
+    try std.testing.expectEqual(@as(usize, 108), key_data.total_coeff_modulus_bit_count);
+
+    const tables = key_data.plain_ntt_tables orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 4096), tables.degree);
+    try std.testing.expectEqual(@as(u64, 65537), tables.modulus);
+    // The NTT root must be a primitive 2N = 8192-th root of unity mod t.
+    try std.testing.expectEqual(@as(u64, 1), uint.powMod(tables.root, 8192, 65537));
+    try std.testing.expect(uint.powMod(tables.root, 4096, 65537) != 1);
+
+    try std.testing.expectEqual(@as(usize, 4096), key_data.galois_tool.coeff_count);
+}
+
+test "BGV context disables batching without a plain NTT root" {
+    const allocator = std.testing.allocator;
+    var parms = try params.EncryptionParameters.init(allocator, .bgv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(4096);
+    const mods = try modulus.CoeffModulus.create(allocator, 4096, &.{ 36, 36, 36 });
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    // 2N = 8192 does not divide t - 1 = 12288, so no primitive root exists.
+    try parms.setPlainModulus(12289);
+
+    var ctx = try SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    try std.testing.expect(ctx.parametersSet());
+    const key_data = ctx.keyContextData();
+    try std.testing.expect(!key_data.qualifiers.using_batching);
+    try std.testing.expect(key_data.plain_ntt_tables == null);
+    try std.testing.expectEqual(@as(usize, 4096), key_data.galois_tool.coeff_count);
+}
+
+test "BFV context still enables batching" {
+    const allocator = std.testing.allocator;
+    var parms = try params.EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(2048);
+    const mods = try modulus.CoeffModulus.create(allocator, 2048, &.{ 27, 27 });
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(65537);
+
+    var ctx = try SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    try std.testing.expect(ctx.parametersSet());
+    const key_data = ctx.keyContextData();
+    try std.testing.expect(key_data.qualifiers.using_batching);
+    try std.testing.expect(key_data.plain_ntt_tables != null);
+    try std.testing.expectEqual(@as(usize, 2048), key_data.galois_tool.coeff_count);
+}
+
+test "context rejects non-BFV/BGV schemes" {
+    const allocator = std.testing.allocator;
+
+    {
+        var parms = try params.EncryptionParameters.init(allocator, .ckks);
+        defer parms.deinit();
+        try parms.setPolyModulusDegree(2048);
+        const mods = try modulus.CoeffModulus.create(allocator, 2048, &.{27});
+        defer allocator.free(mods);
+        try parms.setCoeffModulus(mods);
+        try std.testing.expectError(
+            error.InvalidParameters,
+            SealContext.init(allocator, &parms, true, .tc128),
+        );
+    }
+
+    {
+        var parms = try params.EncryptionParameters.init(allocator, .none);
+        defer parms.deinit();
+        try std.testing.expectError(
+            error.InvalidParameters,
+            SealContext.init(allocator, &parms, true, .tc128),
+        );
+    }
+}
+
+test "BGV using_fast_plain_lift requires every q_i > t" {
+    const allocator = std.testing.allocator;
+
+    {
+        var parms = try params.EncryptionParameters.init(allocator, .bgv);
+        defer parms.deinit();
+        try parms.setPolyModulusDegree(4096);
+        const mods = try modulus.CoeffModulus.create(allocator, 4096, &.{ 36, 36, 36 });
+        defer allocator.free(mods);
+        try parms.setCoeffModulus(mods);
+        try parms.setPlainModulus(65537);
+
+        var ctx = try SealContext.init(allocator, &parms, true, .tc128);
+        defer ctx.deinit();
+        try std.testing.expect(ctx.parametersSet());
+        try std.testing.expect(ctx.keyContextData().qualifiers.using_fast_plain_lift);
+    }
+
+    {
+        // Both q_i are below t = 65537, but Q itself exceeds t and every pair
+        // is coprime, so the parameters stay valid without the fast lift.
+        var parms = try params.EncryptionParameters.init(allocator, .bgv);
+        defer parms.deinit();
+        try parms.setPolyModulusDegree(2048);
+        const q0 = try modulus.Modulus.init(12289);
+        const q1 = try modulus.Modulus.init(40961);
+        try parms.setCoeffModulus(&.{ q0, q1 });
+        try parms.setPlainModulus(65537);
+
+        var ctx = try SealContext.init(allocator, &parms, true, .tc128);
+        defer ctx.deinit();
+        try std.testing.expect(ctx.parametersSet());
+        const key_data = ctx.keyContextData();
+        try std.testing.expect(!key_data.qualifiers.using_fast_plain_lift);
+        try std.testing.expect(key_data.qualifiers.using_batching);
+        try std.testing.expect(key_data.plain_ntt_tables != null);
+    }
 }
 
 test "context rejects invalid parameters" {
