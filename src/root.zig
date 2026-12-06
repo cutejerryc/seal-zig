@@ -16,6 +16,7 @@ pub const core = struct {
     pub const views = @import("core/views.zig");
     pub const rns = @import("core/rns.zig");
     pub const rnstool = @import("core/rnstool.zig");
+    pub const poly = @import("core/poly.zig");
 };
 
 test {
@@ -27,5 +28,6 @@ test {
     _ = @import("core/views.zig");
     _ = @import("core/rns.zig");
     _ = @import("core/rnstool.zig");
+    _ = @import("core/poly.zig");
     @import("std").testing.refAllDecls(@This());
 }
