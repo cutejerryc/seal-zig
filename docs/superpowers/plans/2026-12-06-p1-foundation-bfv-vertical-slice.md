@@ -1182,7 +1182,7 @@ git commit -m "feat: add SEAL header serialization, modulus and encryption param
   - `context.ParmsId = [4]u64`
   - `context.ParmsId.zero`
   - `context.Qualifiers = struct { parameters_set, using_fft, using_ntt, using_batching, using_fast_plain_lift, using_descending_modulus_chain, sec_level, error: ?ParamError }`
-  - `context.ContextData = struct { params: EncryptionParameters, parms_id: ParmsId, qualifiers: Qualifiers, ntt_tables: []NttTables, rns_tool: RnsTool, coeff_div_plain_modulus: []u64, plain_upper_half_threshold: u64, coeff_modulus_mod_plain_modulus: u64 }`
+  - `context.ContextData = struct { params: EncryptionParameters, parms_id: ParmsId, qualifiers: Qualifiers, ntt_tables: []NttTables, rns_tool: RnsTool, coeff_div_plain_modulus: []u64, upper_half_increment: []u64, plain_upper_half_increment: []u64, plain_upper_half_threshold: u64, coeff_modulus_mod_plain_modulus: u64 }`
   - `context.SealContext.init(allocator, params: *const EncryptionParameters, expand_chain: bool, sec_level: SecLevel) Error!SealContext`（克隆参数，调用方保留 `params` 所有权）
   - `SealContext.deinit`
   - `SealContext.firstContextData/lastContextData/getContextData/keyParmsId/firstParmsId/lastParmsId/parametersSet`
@@ -1228,9 +1228,11 @@ Expected: `context` 未定义。
 - `SealContext` 用堆分配的 `ArenaAllocator` 持有 `ContextData` 链、NTT 表、`RnsTool`；`deinit` 先逐个释放/由 arena 一次性释放，再销毁 arena。
 - 每个数据层的 `RnsTool` 必须用 Task 9 的确定性 `getPrimes(2*N, 61, ...)` 构造；它决定 BFV 乘法的 `B`/`Bsk` 基，进而决定 KAT 的 `product` 字节。不要用随机素数或不同的 base 大小。
 - 同时按 SEAL `ContextData` 计算 BFV 明文缩放所需的字段：
-  - `coeff_div_plain_modulus[i] = q_i / t`；
-  - `coeff_modulus_mod_plain_modulus = (prod(q_i) mod t)`；
+  - `Delta = prod(q_i) / t`（大整数），`coeff_div_plain_modulus[i] = Delta mod q_i`（**不是** `q_i / t`）；
+  - `coeff_modulus_mod_plain_modulus = prod(q_i) mod t`；
+  - `upper_half_increment[i] = (prod(q_i) mod t) mod q_i`；
   - `plain_upper_half_threshold = (t + 1) / 2`；
+  - `plain_upper_half_increment`：若所有 `q_i > t` 则为每个 `q_i - t`，否则为 `prod(q) - t` 的 limb 数组；
   - 这些字段被 `multiply_add_plain_with_scaling_variant` / `multiply_plain` 使用，缺失会导致加密和明文运算结果错误。
 - 校验：scheme 必须是 BFV（P1）；N 范围/2 的幂；coeff modulus 数量/位数/`p ≡ 1 mod 2N`；plain modulus 合法；安全级别（`security.maxBitCount`）。
 - 链：从 key params 开始，逐层 pop 最后一个 coeff modulus，直到只剩 1 个或参数无效；`chain_index` 记录。
