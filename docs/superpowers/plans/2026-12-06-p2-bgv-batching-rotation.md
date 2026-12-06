@@ -285,7 +285,7 @@ pub const GaloisTool = struct {
 - `PlainModulus.batching` 已存在；本任务加测试确认 SEAL 4.7.3 行为：`(4096,17) == 114689`（不是 65537；SEAL 从 17-bit 上界向下找素数）。
 
 **实现要点（SEAL 参考）：**
-- `init`：`coeff_count` 必须是 2 的幂且在 SEAL 允许的 `[1024, 32768]` 内，否则 `InvalidArgument`。
+- `init`：`coeff_count` 必须是 2 的幂且在 `[limits.min_poly_modulus_degree, limits.max_poly_modulus_degree]`（即 `[2, 131072]`）内，否则 `InvalidArgument`；这与 SEAL `GaloisTool::initialize` 使用的 `SEAL_POLY_MOD_DEGREE_MIN/MAX` 一致。
 - `GaloisTool::generate_table_ntt`（`util/galois.cpp:18`）：`for i in [N,2N)`，`reversed = reverse_bits(i, logN+1)`，`index_raw = (elt*reversed)>>1 & (N-1)`，`table[i-N] = reverse_bits(index_raw, logN)`；`applyGaloisNtt` 按 `result[i] = operand[table[i]]` 应用（注意方向）。
 - `apply_galois`：`index_raw` 从 0 开始，每次 `+= elt`；`index = index_raw & (N-1)`；若 `(index_raw >> logN) & 1` 非零则 `result[index] = -operand[i] mod q`，否则 `operand[i]`；调用方保证 `result` 与 `operand` 不重叠。
 - `get_elt_from_step`：step 0 → `2N-1`；否则 `|step| >= N/2` 返回 `InvalidArgument`；正 step → `3^step mod 2N`；负 step → `3^(N/2-|step|) mod 2N`。`step` 为 `i32` 最小值时用无符号幅值，避免溢出。
