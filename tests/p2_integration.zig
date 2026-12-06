@@ -762,3 +762,179 @@ test "P2 BGV basic KAT addition matches SEAL" {
     try direct.save(&direct_writer);
     try std.testing.expectEqualSlices(u8, buffer, direct_buffer);
 }
+
+fn savedPlaintextBytes(
+    allocator: std.mem.Allocator,
+    plain: *const seal.plaintext.Plaintext,
+) ![]u8 {
+    const buffer = try allocator.alloc(u8, plain.saveSize());
+    errdefer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try plain.save(&writer);
+    return buffer;
+}
+
+fn expectBgvPlaintextMetadata(
+    result: *const seal.ciphertext.Ciphertext,
+    input: *const seal.ciphertext.Ciphertext,
+) !void {
+    try std.testing.expectEqualSlices(u64, &input.parms_id, &result.parms_id);
+    try std.testing.expectEqual(input.size, result.size);
+    try std.testing.expect(result.is_ntt_form);
+    try std.testing.expectEqual(input.correction_factor, result.correction_factor);
+    try std.testing.expectEqual(input.scale, result.scale);
+    try std.testing.expectEqual(input.poly_modulus_degree, result.poly_modulus_degree);
+    try std.testing.expectEqual(input.coeff_modulus_size, result.coeff_modulus_size);
+}
+
+fn trimmedCoeffCount(values: []const u64) usize {
+    var count = values.len;
+    while (count > 0 and values[count - 1] == 0) count -= 1;
+    return @max(count, 1);
+}
+
+fn expectDecryptedModuloT(
+    decrypted: *const seal.plaintext.Plaintext,
+    expected: []const u64,
+) !void {
+    const count = trimmedCoeffCount(expected);
+    try std.testing.expectEqual(count, decrypted.coeff_count);
+    try std.testing.expectEqualSlices(u64, expected[0..count], decrypted.data[0..count]);
+}
+
+test "P2 BGV plaintext arithmetic on a two-limb KAT ciphertext" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvModswitch(allocator, @embedFile("kat/p2_bgv_modswitch.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &fx.ctx, raw.secret_key);
+    defer secret.deinit();
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ct.deinit();
+
+    try std.testing.expect(ct.is_ntt_form);
+    try std.testing.expectEqual(@as(usize, 2), ct.coeff_modulus_size);
+    try std.testing.expectEqual(@as(u64, 1), ct.correction_factor);
+    try std.testing.expectEqualSlices(u64, &raw.first_parms_id, &ct.parms_id);
+
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, &secret);
+
+    // The first-level ciphertext and the mod-switched KAT ciphertext carry the
+    // same message, so the serialized switched plaintext is an exact oracle.
+    var m = try dec.decrypt(&ct);
+    defer m.deinit();
+    const m_bytes = try savedPlaintextBytes(allocator, &m);
+    defer allocator.free(m_bytes);
+    try std.testing.expectEqualSlices(u8, raw.decrypted_switched_plaintext, m_bytes);
+
+    const n = raw.poly_modulus_degree;
+    const t = raw.plain_modulus;
+    try std.testing.expect(m.coeff_count <= n);
+
+    var p = try seal.plaintext.Plaintext.init(allocator);
+    defer p.deinit();
+    try p.resize(n);
+    for (p.data, 0..) |*value, i| {
+        value.* = (@as(u64, @intCast(i)) * 11 + 5) % t;
+    }
+    try std.testing.expect(!p.isNttForm());
+
+    const expected_add = try allocator.alloc(u64, n);
+    defer allocator.free(expected_add);
+    const expected_sub = try allocator.alloc(u64, n);
+    defer allocator.free(expected_sub);
+    const expected_mul = try allocator.alloc(u64, n);
+    defer allocator.free(expected_mul);
+    for (0..n) |i| {
+        const mi = if (i < m.coeff_count) m.data[i] else 0;
+        const pi = p.data[i];
+        expected_add[i] = (mi + pi) % t;
+        expected_sub[i] = (mi + t - pi) % t;
+    }
+    // BGV multiply_plain is a polynomial product in R_t: the plaintext is
+    // signed-lifted and NTT-transformed, so decryption yields the negacyclic
+    // convolution m(X) * p(X) mod (X^N + 1, t), not a coefficient-wise product.
+    for (0..n) |k| {
+        var acc: i128 = 0;
+        for (0..n) |i| {
+            const mi = if (i < m.coeff_count) m.data[i] else 0;
+            if (mi == 0) continue;
+            const term: i128 = @intCast(mi * p.data[if (k >= i) k - i else k + n - i]);
+            acc += if (k >= i) term else -term;
+        }
+        expected_mul[k] = @intCast(@mod(acc, @as(i128, @intCast(t))));
+    }
+
+    var added = try seal.bgv.addPlain(allocator, &fx.ctx, &ct, &p);
+    defer added.deinit();
+    try expectBgvPlaintextMetadata(&added, &ct);
+    var dec_added = try dec.decrypt(&added);
+    defer dec_added.deinit();
+    try expectDecryptedModuloT(&dec_added, expected_add);
+
+    var subtracted = try seal.bgv.subPlain(allocator, &fx.ctx, &ct, &p);
+    defer subtracted.deinit();
+    try expectBgvPlaintextMetadata(&subtracted, &ct);
+    var dec_subtracted = try dec.decrypt(&subtracted);
+    defer dec_subtracted.deinit();
+    try expectDecryptedModuloT(&dec_subtracted, expected_sub);
+
+    var multiplied = try seal.bgv.multiplyPlain(allocator, &fx.ctx, &ct, &p);
+    defer multiplied.deinit();
+    try expectBgvPlaintextMetadata(&multiplied, &ct);
+    var dec_multiplied = try dec.decrypt(&multiplied);
+    defer dec_multiplied.deinit();
+    try expectDecryptedModuloT(&dec_multiplied, expected_mul);
+
+    // An NTT-form plaintext must produce byte-identical output to the
+    // coefficient-form one.
+    const level = fx.ctx.firstContextData();
+    const cms = level.params.coeff_modulus.len;
+    try std.testing.expectEqual(@as(usize, 2), cms);
+    const lifted = try seal.bgv.liftPlaintext(allocator, level, &p);
+    defer allocator.free(lifted);
+    for (0..cms) |i| {
+        seal.core.ntt.forward(&level.ntt_tables[i], lifted[i * n ..][0..n]);
+    }
+    var p_ntt = try seal.plaintext.Plaintext.init(allocator);
+    defer p_ntt.deinit();
+    try p_ntt.resize(n * cms);
+    @memcpy(p_ntt.data, lifted);
+    p_ntt.parms_id = ct.parms_id;
+
+    var multiplied_ntt = try seal.bgv.multiplyPlain(allocator, &fx.ctx, &ct, &p_ntt);
+    defer multiplied_ntt.deinit();
+    try expectBgvPlaintextMetadata(&multiplied_ntt, &ct);
+    const multiplied_bytes = try savedCiphertextBytes(allocator, &multiplied);
+    defer allocator.free(multiplied_bytes);
+    const multiplied_ntt_bytes = try savedCiphertextBytes(allocator, &multiplied_ntt);
+    defer allocator.free(multiplied_ntt_bytes);
+    try std.testing.expectEqualSlices(u8, multiplied_bytes, multiplied_ntt_bytes);
+
+    // A correction factor of two exercises the multi-limb `cf != 1` path:
+    // decryption sees 2*m and rescales by 2^-1 mod t.
+    var ct2 = try ct.clone(allocator);
+    defer ct2.deinit();
+    for (0..ct2.size) |k| {
+        const scaled = try seal.bgv.multiplyPolyScalarBalanced(allocator, level, ct.polyConst(k), 2);
+        defer allocator.free(scaled);
+        @memcpy(ct2.poly(k), scaled);
+    }
+    ct2.correction_factor = 2;
+    try std.testing.expectEqual(@as(usize, 2), ct2.coeff_modulus_size);
+
+    var dec2 = try dec.decrypt(&ct2);
+    defer dec2.deinit();
+    try std.testing.expectEqual(m.coeff_count, dec2.coeff_count);
+    try std.testing.expectEqualSlices(u64, m.data, dec2.data);
+
+    var added2 = try seal.bgv.addPlain(allocator, &fx.ctx, &ct2, &p);
+    defer added2.deinit();
+    try expectBgvPlaintextMetadata(&added2, &ct2);
+    try std.testing.expectEqual(@as(u64, 2), added2.correction_factor);
+    var dec_added2 = try dec.decrypt(&added2);
+    defer dec_added2.deinit();
+    try expectDecryptedModuloT(&dec_added2, expected_add);
+}
