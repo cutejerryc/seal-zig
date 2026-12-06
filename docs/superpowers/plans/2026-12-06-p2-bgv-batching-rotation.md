@@ -569,15 +569,16 @@ pub fn multiplyPlain(allocator, ctx, ct, plain) errors.Error!Ciphertext;
 ```
 
 **实现（SEAL `evaluator.cpp:1876/1989`、`multiply_plain_inplace`）：**
-- 校验：ct BGV NTT；plain 非 NTT；`plain.coeff_count <= N`。
+- 校验：ct BGV NTT；`addPlain/subPlain` 要求 plain 非 NTT；非 NTT plain 需 `coeff_count <= N`；`multiplyPlain` 还接受 NTT plain（要求 `plain.parms_id == ct.parms_id` 且 `coeff_count == N*cms`）。
 - `addPlain/subPlain`：
   1. `scaled[i] = plain[i] * ct.correction_factor mod t`；
   2. 按 Task 5 的 signed lift 规则提升到每个 q_i；
   3. 每个 limb NTT；
   4. 加到/减自 c0（只改 poly 0），其余 poly 不变；cf 不变。
 - `multiplyPlain`：
-  1. 直接 signed lift plain（**不乘 cf**），NTT；
-  2. 对 ct 的每个 poly、每个 limb 逐点乘；cf 不变；size 不变。
+  1. 非 NTT plain：直接 signed lift（**不乘 cf**），NTT；
+  2. NTT plain：要求 `parms_id` 匹配且 `coeff_count == N*cms`，直接使用已 NTT 的数据；
+  3. 对 ct 的每个 poly、每个 limb 逐点乘；cf 不变；size 不变。
 - BFV 路径继续走 P1 `bfv.addPlain` 等；Evaluator 分派。
 
 **测试：**
@@ -585,7 +586,8 @@ pub fn multiplyPlain(allocator, ctx, ct, plain) errors.Error!Ciphertext;
 2. `addPlain` 负系数：plain 含 `t-1`（表示 -1），解密结果应为密文明文 -1；`subPlain` 反之。
 3. `multiplyPlain`：batch 编码的 plain 相乘后解密 slots = `slots[i]^2 mod t`（用 KAT `p2_bgv_basic` 的 ct/plain）。
 4. cf 缩放单元测试：构造 `ct2 = 2*ct`（每个 limb 乘 2，cf=2）；`addPlain(ct2, plain)` 解密应等于 `2*m + 2*plain` 再乘 `cf^{-1}= (t+1)/2` → `m+plain`。验证 cf 不变。
-5. 负向：plain NTT 形态、coeff_count>N、ct 非 NTT、BFV 路径回归。
+5. NTT 明文 multiplyPlain：把同一个 coefficient plain 做 signed lift + 每 limb NTT，设 `parms_id=ct.parms_id`、`coeff_count=N*cms`；`multiplyPlain(ct, plain_ntt)` 的字节应等于 `multiplyPlain(ct, plain_coeff)`，解密结果一致。
+6. 负向：`addPlain/subPlain` 传 NTT plain → `InvalidArgument`；`multiplyPlain` 传 NTT plain 但 `parms_id` 不匹配或 `coeff_count != N*cms` → `InvalidArgument`；非 NTT plain 的 `coeff_count>N`、ct 非 NTT、BFV 路径回归。
 
 - [ ] **Step 1: 写失败测试（KAT + 负系数）**
 - [ ] **Step 2: 实现 lift/scaling 与三个 API**
