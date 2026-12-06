@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const errors = @import("errors.zig");
+const limits = @import("limits.zig");
 const common = @import("common.zig");
 const mod_arith = @import("core/mod_arith.zig");
 const uint = @import("core/uint.zig");
@@ -20,8 +21,14 @@ pub const GaloisTool = struct {
 
     pub const generator: u64 = 3;
 
+    /// SEAL `GaloisTool::initialize` accepts any power of two in the global
+    /// polynomial degree range, not only the batching-friendly sizes.
     pub fn init(allocator: std.mem.Allocator, coeff_count: usize) errors.Error!GaloisTool {
-        if (coeff_count < 1024 or coeff_count > 32768) return error.InvalidArgument;
+        if (coeff_count < limits.min_poly_modulus_degree or
+            coeff_count > limits.max_poly_modulus_degree)
+        {
+            return error.InvalidArgument;
+        }
         const power = common.getPowerOfTwo(coeff_count) orelse return error.InvalidArgument;
         return .{
             .allocator = allocator,
@@ -166,14 +173,19 @@ fn slicesOverlap(a: []const u64, b: []const u64) bool {
 }
 
 test "GaloisTool init validates degree range" {
-    try std.testing.expectError(error.InvalidArgument, GaloisTool.init(std.testing.allocator, 512));
+    try std.testing.expectError(error.InvalidArgument, GaloisTool.init(std.testing.allocator, 1));
     try std.testing.expectError(error.InvalidArgument, GaloisTool.init(std.testing.allocator, 1023));
-    try std.testing.expectError(error.InvalidArgument, GaloisTool.init(std.testing.allocator, 65536));
+    try std.testing.expectError(error.InvalidArgument, GaloisTool.init(std.testing.allocator, 262144));
 
-    var tool = try GaloisTool.init(std.testing.allocator, 1024);
-    defer tool.deinit();
-    try std.testing.expectEqual(@as(u6, 10), tool.coeff_count_power);
-    try std.testing.expectEqual(@as(usize, 1024), tool.coeff_count);
+    for ([_]usize{ 2, 512, 1024, 4096, 32768, 65536, 131072 }) |degree| {
+        var tool = try GaloisTool.init(std.testing.allocator, degree);
+        defer tool.deinit();
+        try std.testing.expectEqual(degree, tool.coeff_count);
+        try std.testing.expectEqual(
+            @as(u6, std.math.log2_int(usize, degree)),
+            tool.coeff_count_power,
+        );
+    }
 }
 
 test "getEltFromStep matches SEAL" {
@@ -223,6 +235,13 @@ test "getEltsAll returns 2*logN-1 elements" {
         const product: u64 = @as(u64, elts[i]) * elts[i + 1] % 2048;
         try std.testing.expectEqual(@as(u64, 1), product);
     }
+
+    // Minimum degree: logN = 1, so the only element is 2N - 1.
+    var tiny = try GaloisTool.init(std.testing.allocator, 2);
+    defer tiny.deinit();
+    const tiny_elts = try tiny.getEltsAll(std.testing.allocator);
+    defer std.testing.allocator.free(tiny_elts);
+    try std.testing.expectEqualSlices(u32, &.{3}, tiny_elts);
 }
 
 test "applyGalois permutes monomials and negates the wrap" {
