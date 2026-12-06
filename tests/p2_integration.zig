@@ -559,6 +559,75 @@ test "P2 BGV negative paths" {
     try std.testing.expectError(error.InvalidArgument, bfv_dec.decrypt(&bfv_ntt_ct));
 }
 
+fn savedCiphertextBytes(
+    allocator: std.mem.Allocator,
+    ct: *const seal.ciphertext.Ciphertext,
+) ![]u8 {
+    const buffer = try allocator.alloc(u8, ct.saveSize());
+    errdefer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try ct.save(&writer);
+    return buffer;
+}
+
+test "P2 BGV basic KAT plaintext arithmetic matches SEAL" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvBasic(allocator, @embedFile("kat/p2_bgv_basic.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ct.deinit();
+    var plain = try seal.plaintext.Plaintext.load(allocator, &fx.ctx, raw.plaintext);
+    defer plain.deinit();
+    try std.testing.expect(!plain.isNttForm());
+    try std.testing.expectEqual(raw.poly_modulus_degree, plain.coeff_count);
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    defer evaluator.deinit();
+
+    var added = try evaluator.addPlain(&ct, &plain);
+    defer added.deinit();
+    const add_bytes = try savedCiphertextBytes(allocator, &added);
+    defer allocator.free(add_bytes);
+    try std.testing.expectEqual(raw.add_plain.len, add_bytes.len);
+    try std.testing.expectEqualSlices(u8, raw.add_plain, add_bytes);
+
+    var subtracted = try evaluator.subPlain(&ct, &plain);
+    defer subtracted.deinit();
+    const sub_bytes = try savedCiphertextBytes(allocator, &subtracted);
+    defer allocator.free(sub_bytes);
+    try std.testing.expectEqual(raw.sub_plain.len, sub_bytes.len);
+    try std.testing.expectEqualSlices(u8, raw.sub_plain, sub_bytes);
+
+    var multiplied = try evaluator.multiplyPlain(&ct, &plain);
+    defer multiplied.deinit();
+    const mul_bytes = try savedCiphertextBytes(allocator, &multiplied);
+    defer allocator.free(mul_bytes);
+    try std.testing.expectEqual(raw.multiply_plain.len, mul_bytes.len);
+    try std.testing.expectEqualSlices(u8, raw.multiply_plain, mul_bytes);
+
+    // The evaluator dispatch must match the direct scheme functions exactly.
+    var direct_add = try seal.bgv.addPlain(allocator, &fx.ctx, &ct, &plain);
+    defer direct_add.deinit();
+    const direct_add_bytes = try savedCiphertextBytes(allocator, &direct_add);
+    defer allocator.free(direct_add_bytes);
+    try std.testing.expectEqualSlices(u8, add_bytes, direct_add_bytes);
+
+    var direct_sub = try seal.bgv.subPlain(allocator, &fx.ctx, &ct, &plain);
+    defer direct_sub.deinit();
+    const direct_sub_bytes = try savedCiphertextBytes(allocator, &direct_sub);
+    defer allocator.free(direct_sub_bytes);
+    try std.testing.expectEqualSlices(u8, sub_bytes, direct_sub_bytes);
+
+    var direct_mul = try seal.bgv.multiplyPlain(allocator, &fx.ctx, &ct, &plain);
+    defer direct_mul.deinit();
+    const direct_mul_bytes = try savedCiphertextBytes(allocator, &direct_mul);
+    defer allocator.free(direct_mul_bytes);
+    try std.testing.expectEqualSlices(u8, mul_bytes, direct_mul_bytes);
+}
+
 test "P2 computePhaseBgv returns the NTT phase of c0 only" {
     const allocator = std.testing.allocator;
     var fx = try bgvFixtureModuli(allocator, 1024, &.{40961}, 12289);

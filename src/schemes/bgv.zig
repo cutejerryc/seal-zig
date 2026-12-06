@@ -87,6 +87,167 @@ pub fn encryptPlaintextAdd(
 /// Alias matching the encryption dispatch interface.
 pub const addPlaintext = encryptPlaintextAdd;
 
+/// Signed-lifts `plain[i] * correction_factor mod t` to RNS form without
+/// modifying the input. Reuses `liftPlaintext` so the signed-lift rule stays
+/// in one place.
+fn liftScaledPlaintext(
+    allocator: std.mem.Allocator,
+    level: *const context.ContextData,
+    plain: *const plaintext.Plaintext,
+    correction_factor: u64,
+) errors.Error![]u64 {
+    const degree = level.params.poly_modulus_degree;
+    const t = level.params.plain_modulus.value;
+    if (plain.isNttForm()) return error.InvalidArgument;
+    if (plain.coeff_count > degree or plain.data.len < plain.coeff_count) {
+        return error.InvalidArgument;
+    }
+    if (t < 2 or correction_factor == 0 or correction_factor >= t) {
+        return error.InvalidArgument;
+    }
+
+    var scaled = try plaintext.Plaintext.init(allocator);
+    defer scaled.deinit();
+    try scaled.resize(plain.coeff_count);
+    for (plain.data[0..plain.coeff_count], scaled.data) |value, *out| {
+        out.* = mod_arith.multiplyMod(value % t, correction_factor, t);
+    }
+    return liftPlaintext(allocator, level, &scaled);
+}
+
+/// Validates the shared BGV plaintext-operation preconditions: the
+/// ciphertext must be a BGV ciphertext at a valid level, in NTT form, with at
+/// least two polynomials, unit scale, and an invertible correction factor.
+fn validatePlainOperation(
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+) errors.Error!*const context.ContextData {
+    const level = try validate(ctx, ct);
+    if (!ct.is_ntt_form or ct.size < 2) return error.InvalidArgument;
+    if (ct.scale != 1.0) return error.InvalidArgument;
+    const t = level.params.plain_modulus.value;
+    if (t < 2 or ct.correction_factor == 0 or ct.correction_factor >= t) {
+        return error.InvalidArgument;
+    }
+    return level;
+}
+
+fn plainAddSub(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    plain: *const plaintext.Plaintext,
+    subtract: bool,
+) errors.Error!ciphertext.Ciphertext {
+    const level = try validatePlainOperation(ctx, ct);
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    if (plain.isNttForm()) return error.InvalidArgument;
+    if (plain.coeff_count > degree or plain.data.len < plain.coeff_count) {
+        return error.InvalidArgument;
+    }
+
+    const lifted = try liftScaledPlaintext(allocator, level, plain, ct.correction_factor);
+    defer allocator.free(lifted);
+    for (0..cms) |i| {
+        ntt.forward(&level.ntt_tables[i], lifted[i * degree ..][0..degree]);
+    }
+
+    var result = try ct.clone(allocator);
+    errdefer result.deinit();
+    const c0 = result.poly(0);
+    for (0..cms) |i| {
+        const q = level.params.coeff_modulus[i].value;
+        const block = lifted[i * degree ..][0..degree];
+        for (0..degree) |c| {
+            const index = i * degree + c;
+            c0[index] = if (subtract)
+                mod_arith.subMod(c0[index], block[c], q)
+            else
+                mod_arith.addMod(c0[index], block[c], q);
+        }
+    }
+    return result;
+}
+
+/// Adds a coefficient-form plaintext to the c_0 component of an NTT-form BGV
+/// ciphertext. Each plaintext coefficient is scaled by the ciphertext
+/// correction factor modulo `t` before the signed lift, matching SEAL's
+/// `add_plain_inplace` BGV branch. The result inherits `parms_id`, size, NTT
+/// form, scale, and correction factor from `ct`; both inputs are untouched.
+pub fn addPlain(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    plain: *const plaintext.Plaintext,
+) errors.Error!ciphertext.Ciphertext {
+    return plainAddSub(allocator, ctx, ct, plain, false);
+}
+
+/// Subtracts a coefficient-form plaintext from c_0; see `addPlain`.
+pub fn subPlain(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    plain: *const plaintext.Plaintext,
+) errors.Error!ciphertext.Ciphertext {
+    return plainAddSub(allocator, ctx, ct, plain, true);
+}
+
+/// Multiplies every polynomial of an NTT-form BGV ciphertext by a plaintext
+/// modulo each coefficient modulus. A coefficient-form plaintext is signed
+/// lifted (without correction-factor scaling) and NTT-transformed per limb; an
+/// NTT-form plaintext is used directly and must match the ciphertext
+/// `parms_id` and hold `N * cms` coefficients. The correction factor and size
+/// are unchanged.
+pub fn multiplyPlain(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    plain: *const plaintext.Plaintext,
+) errors.Error!ciphertext.Ciphertext {
+    const level = try validatePlainOperation(ctx, ct);
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    const total = degree * cms;
+
+    var lifted: ?[]u64 = null;
+    defer if (lifted) |values| allocator.free(values);
+
+    const plain_rns: []const u64 = if (plain.isNttForm()) blk: {
+        if (!std.mem.eql(u64, &plain.parms_id, &ct.parms_id)) return error.InvalidArgument;
+        if (plain.coeff_count != total or plain.data.len < total) {
+            return error.InvalidArgument;
+        }
+        break :blk plain.data[0..total];
+    } else blk: {
+        if (plain.coeff_count > degree or plain.data.len < plain.coeff_count) {
+            return error.InvalidArgument;
+        }
+        const values = try liftPlaintext(allocator, level, plain);
+        for (0..cms) |i| {
+            ntt.forward(&level.ntt_tables[i], values[i * degree ..][0..degree]);
+        }
+        lifted = values;
+        break :blk values;
+    };
+
+    var result = try ct.clone(allocator);
+    errdefer result.deinit();
+    for (0..result.size) |k| {
+        const poly = result.poly(k);
+        for (0..cms) |i| {
+            const q = level.params.coeff_modulus[i].value;
+            const block = poly[i * degree ..][0..degree];
+            const plain_block = plain_rns[i * degree ..][0..degree];
+            for (0..degree) |c| {
+                block[c] = mod_arith.multiplyMod(block[c], plain_block[c], q);
+            }
+        }
+    }
+    return result;
+}
+
 /// Correction factors `(f, e1, e2)` with `e1 * cf1 == e2 * cf2 == f (mod t)`
 /// and minimal `|bal(e1)| + |bal(e2)|`. Exact port of SEAL
 /// `balance_correction_factors`.
@@ -919,4 +1080,338 @@ test "BGV arithmetic rejects invalid inputs" {
     // Empty addMany.
     const empty = [_]*const ciphertext.Ciphertext{};
     try std.testing.expectError(error.InvalidArgument, addMany(allocator, &fx.ctx, empty[0..]));
+}
+
+/// Expected coefficient of the negacyclic product `message * plain mod t`.
+fn expectedProductCoefficient(
+    degree: usize,
+    message: []const u64,
+    plain: []const u64,
+    index: usize,
+    t: u64,
+) u64 {
+    const t_i: i128 = @intCast(t);
+    var acc: i128 = 0;
+    for (plain, 0..) |value, j| {
+        const centered: i128 = if (value > t / 2)
+            @as(i128, @intCast(value)) - t_i
+        else
+            @as(i128, @intCast(value));
+        if (j <= index) {
+            acc += centered * @as(i128, @intCast(message[index - j]));
+        } else {
+            acc -= centered * @as(i128, @intCast(message[degree + index - j]));
+        }
+    }
+    return @intCast(@mod(acc, t_i));
+}
+
+test "BGV plaintext add/sub handle signs and correction factors" {
+    const allocator = std.testing.allocator;
+    const degree = 2048;
+    const t: u64 = 65537;
+    var fx = try bgvTestFixture(allocator, degree, &.{ 27, 27 }, t);
+    defer fx.deinit();
+
+    var keygen = try @import("../key_generator.zig").KeyGenerator.init(
+        allocator,
+        &fx.ctx,
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    );
+    defer keygen.deinit();
+
+    var message_plain = try plaintext.Plaintext.init(allocator);
+    defer message_plain.deinit();
+    try message_plain.resize(degree);
+    for (message_plain.data, 0..) |*value, i| value.* = (i * 17 + 9) % t;
+    message_plain.data[0] = 0;
+    message_plain.data[1] = 1;
+    message_plain.data[degree - 1] = t - 1;
+
+    var enc = @import("../encryptor.zig").Encryptor.init(allocator, &fx.ctx, .{ 2, 4, 6, 8, 10, 12, 14, 16 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&message_plain);
+    defer ct.deinit();
+    var dec = @import("../decryptor.zig").Decryptor.init(allocator, &fx.ctx, keygen.secretKey());
+
+    var operand = try plaintext.Plaintext.init(allocator);
+    defer operand.deinit();
+    try operand.resize(4);
+    operand.data[0] = t - 1;
+    operand.data[1] = 1;
+    operand.data[2] = t - 2;
+    operand.data[3] = 0;
+
+    const ct_snapshot = try allocator.dupe(u64, ct.data);
+    defer allocator.free(ct_snapshot);
+    const operand_snapshot = try allocator.dupe(u64, operand.data);
+    defer allocator.free(operand_snapshot);
+
+    var sum = try addPlain(allocator, &fx.ctx, &ct, &operand);
+    defer sum.deinit();
+    try std.testing.expect(sum.is_ntt_form);
+    try std.testing.expectEqual(@as(usize, 2), sum.size);
+    try std.testing.expectEqual(@as(f64, 1.0), sum.scale);
+    try std.testing.expectEqual(@as(u64, 1), sum.correction_factor);
+    try std.testing.expectEqualSlices(u64, &ct.parms_id, &sum.parms_id);
+    {
+        var decrypted = try dec.decrypt(&sum);
+        defer decrypted.deinit();
+        try std.testing.expectEqual(degree, decrypted.data.len);
+        for (0..degree) |c| {
+            const expected = if (c < operand.coeff_count)
+                (message_plain.data[c] + operand.data[c]) % t
+            else
+                message_plain.data[c];
+            try std.testing.expectEqual(expected, decrypted.data[c]);
+        }
+    }
+
+    var diff = try subPlain(allocator, &fx.ctx, &ct, &operand);
+    defer diff.deinit();
+    try std.testing.expectEqual(@as(u64, 1), diff.correction_factor);
+    {
+        var decrypted = try dec.decrypt(&diff);
+        defer decrypted.deinit();
+        try std.testing.expectEqual(degree, decrypted.data.len);
+        for (0..degree) |c| {
+            const expected = if (c < operand.coeff_count)
+                (message_plain.data[c] + t - operand.data[c]) % t
+            else
+                message_plain.data[c];
+            try std.testing.expectEqual(expected, decrypted.data[c]);
+        }
+    }
+
+    try std.testing.expectEqualSlices(u64, ct_snapshot, ct.data);
+    try std.testing.expectEqualSlices(u64, operand_snapshot, operand.data);
+
+    // Scaling every polynomial by 2 and setting cf = 2 leaves decryption
+    // unchanged; addPlain must scale the operand by cf before lifting.
+    const level = fx.ctx.firstContextData();
+    var scaled_ct = try ct.clone(allocator);
+    defer scaled_ct.deinit();
+    for (0..ct.size) |k| {
+        const scaled = try multiplyPolyScalarBalanced(allocator, level, ct.polyConst(k), 2);
+        defer allocator.free(scaled);
+        @memcpy(scaled_ct.poly(k), scaled);
+    }
+    scaled_ct.correction_factor = 2;
+    const scaled_snapshot = try allocator.dupe(u64, scaled_ct.data);
+    defer allocator.free(scaled_snapshot);
+
+    var scaled_sum = try addPlain(allocator, &fx.ctx, &scaled_ct, &operand);
+    defer scaled_sum.deinit();
+    try std.testing.expectEqual(@as(u64, 2), scaled_sum.correction_factor);
+    try std.testing.expectEqual(@as(usize, 2), scaled_sum.size);
+    {
+        var decrypted = try dec.decrypt(&scaled_sum);
+        defer decrypted.deinit();
+        try std.testing.expectEqual(degree, decrypted.data.len);
+        for (0..degree) |c| {
+            const expected = if (c < operand.coeff_count)
+                (message_plain.data[c] + operand.data[c]) % t
+            else
+                message_plain.data[c];
+            try std.testing.expectEqual(expected, decrypted.data[c]);
+        }
+    }
+
+    var scaled_diff = try subPlain(allocator, &fx.ctx, &scaled_ct, &operand);
+    defer scaled_diff.deinit();
+    try std.testing.expectEqual(@as(u64, 2), scaled_diff.correction_factor);
+    {
+        var decrypted = try dec.decrypt(&scaled_diff);
+        defer decrypted.deinit();
+        try std.testing.expectEqual(degree, decrypted.data.len);
+        for (0..degree) |c| {
+            const expected = if (c < operand.coeff_count)
+                (message_plain.data[c] + t - operand.data[c]) % t
+            else
+                message_plain.data[c];
+            try std.testing.expectEqual(expected, decrypted.data[c]);
+        }
+    }
+
+    try std.testing.expectEqualSlices(u64, scaled_snapshot, scaled_ct.data);
+    try std.testing.expectEqualSlices(u64, operand_snapshot, operand.data);
+}
+
+test "BGV multiplyPlain supports coefficient and NTT plaintexts" {
+    const allocator = std.testing.allocator;
+    const degree = 2048;
+    const t: u64 = 65537;
+    var fx = try bgvTestFixture(allocator, degree, &.{ 27, 27 }, t);
+    defer fx.deinit();
+
+    var keygen = try @import("../key_generator.zig").KeyGenerator.init(
+        allocator,
+        &fx.ctx,
+        .{ 8, 6, 7, 5, 3, 0, 9, 1 },
+    );
+    defer keygen.deinit();
+
+    var message_plain = try plaintext.Plaintext.init(allocator);
+    defer message_plain.deinit();
+    try message_plain.resize(degree);
+    for (message_plain.data, 0..) |*value, i| value.* = (i * 11 + 5) % t;
+    message_plain.data[degree - 1] = t - 1;
+
+    var enc = @import("../encryptor.zig").Encryptor.init(allocator, &fx.ctx, .{ 3, 1, 4, 1, 5, 9, 2, 6 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&message_plain);
+    defer ct.deinit();
+
+    var operand = try plaintext.Plaintext.init(allocator);
+    defer operand.deinit();
+    try operand.resize(6);
+    operand.data[0] = 1;
+    operand.data[1] = 2;
+    operand.data[2] = 0;
+    operand.data[3] = 3;
+    operand.data[4] = t - 1;
+    operand.data[5] = 5;
+
+    var direct = try multiplyPlain(allocator, &fx.ctx, &ct, &operand);
+    defer direct.deinit();
+    try std.testing.expect(direct.is_ntt_form);
+    try std.testing.expectEqual(@as(usize, 2), direct.size);
+    try std.testing.expectEqual(@as(f64, 1.0), direct.scale);
+    try std.testing.expectEqual(@as(u64, 1), direct.correction_factor);
+    try std.testing.expectEqualSlices(u64, &ct.parms_id, &direct.parms_id);
+
+    var dec = @import("../decryptor.zig").Decryptor.init(allocator, &fx.ctx, keygen.secretKey());
+    {
+        var decrypted = try dec.decrypt(&direct);
+        defer decrypted.deinit();
+        try std.testing.expectEqual(degree, decrypted.data.len);
+        for (0..degree) |c| {
+            try std.testing.expectEqual(
+                expectedProductCoefficient(degree, message_plain.data, operand.data, c, t),
+                decrypted.data[c],
+            );
+        }
+    }
+
+    // Build the equivalent NTT-form plaintext: signed lift, forward NTT per
+    // limb, then mark it with the ciphertext parms_id.
+    const level = fx.ctx.firstContextData();
+    const cms = level.params.coeff_modulus.len;
+    const lifted = try liftPlaintext(allocator, level, &operand);
+    defer allocator.free(lifted);
+    for (0..cms) |i| {
+        ntt.forward(&level.ntt_tables[i], lifted[i * degree ..][0..degree]);
+    }
+    var operand_ntt = try plaintext.Plaintext.init(allocator);
+    defer operand_ntt.deinit();
+    try operand_ntt.resize(lifted.len);
+    @memcpy(operand_ntt.data, lifted);
+    operand_ntt.parms_id = ct.parms_id;
+    try std.testing.expect(operand_ntt.isNttForm());
+    try std.testing.expectEqual(degree * cms, operand_ntt.coeff_count);
+
+    var via_ntt = try multiplyPlain(allocator, &fx.ctx, &ct, &operand_ntt);
+    defer via_ntt.deinit();
+    const direct_bytes = try savedCiphertextBytes(allocator, &direct);
+    defer allocator.free(direct_bytes);
+    const ntt_bytes = try savedCiphertextBytes(allocator, &via_ntt);
+    defer allocator.free(ntt_bytes);
+    try std.testing.expectEqualSlices(u8, direct_bytes, ntt_bytes);
+    {
+        var decrypted = try dec.decrypt(&via_ntt);
+        defer decrypted.deinit();
+        try std.testing.expectEqual(degree, decrypted.data.len);
+        for (0..degree) |c| {
+            try std.testing.expectEqual(
+                expectedProductCoefficient(degree, message_plain.data, operand.data, c, t),
+                decrypted.data[c],
+            );
+        }
+    }
+}
+
+test "BGV plaintext arithmetic rejects invalid inputs" {
+    const allocator = std.testing.allocator;
+    const t: u64 = 65537;
+    var fx = try bgvTestFixture(allocator, 2048, &.{ 27, 27 }, t);
+    defer fx.deinit();
+    const level = fx.ctx.firstContextData();
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    const total = degree * cms;
+
+    var ct = try ciphertext.Ciphertext.init(allocator);
+    defer ct.deinit();
+    try ct.resize(&fx.ctx, fx.ctx.firstParmsId(), 2);
+    ct.is_ntt_form = true;
+
+    var operand = try plaintext.Plaintext.init(allocator);
+    defer operand.deinit();
+    try operand.resize(2);
+    operand.data[0] = 1;
+    operand.data[1] = 2;
+
+    var valid_sum = try addPlain(allocator, &fx.ctx, &ct, &operand);
+    defer valid_sum.deinit();
+    try std.testing.expectEqual(@as(usize, 2), valid_sum.size);
+
+    // NTT-form plaintexts are rejected by add/sub but accepted by multiply.
+    var operand_ntt = try plaintext.Plaintext.init(allocator);
+    defer operand_ntt.deinit();
+    try operand_ntt.resize(total);
+    @memset(operand_ntt.data, 0);
+    operand_ntt.data[0] = 1;
+    operand_ntt.parms_id = ct.parms_id;
+    try std.testing.expectError(error.InvalidArgument, addPlain(allocator, &fx.ctx, &ct, &operand_ntt));
+    try std.testing.expectError(error.InvalidArgument, subPlain(allocator, &fx.ctx, &ct, &operand_ntt));
+    var ntt_product = try multiplyPlain(allocator, &fx.ctx, &ct, &operand_ntt);
+    defer ntt_product.deinit();
+    try std.testing.expectEqual(@as(usize, 2), ntt_product.size);
+    try std.testing.expect(ntt_product.is_ntt_form);
+
+    // NTT plaintext with a mismatched parms_id.
+    operand_ntt.parms_id = fx.ctx.keyParmsId();
+    try std.testing.expectError(error.InvalidArgument, multiplyPlain(allocator, &fx.ctx, &ct, &operand_ntt));
+
+    // NTT plaintext with the wrong coefficient count.
+    operand_ntt.parms_id = ct.parms_id;
+    operand_ntt.coeff_count = total - 1;
+    try std.testing.expectError(error.InvalidArgument, multiplyPlain(allocator, &fx.ctx, &ct, &operand_ntt));
+
+    // Non-NTT plaintext with too many coefficients.
+    var oversized = try plaintext.Plaintext.init(allocator);
+    defer oversized.deinit();
+    try oversized.resize(degree + 1);
+    try std.testing.expectError(error.InvalidArgument, addPlain(allocator, &fx.ctx, &ct, &oversized));
+    try std.testing.expectError(error.InvalidArgument, subPlain(allocator, &fx.ctx, &ct, &oversized));
+    try std.testing.expectError(error.InvalidArgument, multiplyPlain(allocator, &fx.ctx, &ct, &oversized));
+
+    // Coefficient-form ciphertext is invalid for all three operations.
+    var coefficient_ct = try ct.clone(allocator);
+    defer coefficient_ct.deinit();
+    coefficient_ct.is_ntt_form = false;
+    try std.testing.expectError(error.InvalidArgument, addPlain(allocator, &fx.ctx, &coefficient_ct, &operand));
+    try std.testing.expectError(error.InvalidArgument, subPlain(allocator, &fx.ctx, &coefficient_ct, &operand));
+    try std.testing.expectError(error.InvalidArgument, multiplyPlain(allocator, &fx.ctx, &coefficient_ct, &operand));
+
+    // Invalid correction factors and scales.
+    var bad_ct = try ct.clone(allocator);
+    defer bad_ct.deinit();
+    bad_ct.correction_factor = 0;
+    try std.testing.expectError(error.InvalidArgument, addPlain(allocator, &fx.ctx, &bad_ct, &operand));
+    try std.testing.expectError(error.InvalidArgument, subPlain(allocator, &fx.ctx, &bad_ct, &operand));
+    try std.testing.expectError(error.InvalidArgument, multiplyPlain(allocator, &fx.ctx, &bad_ct, &operand));
+    bad_ct.correction_factor = t;
+    try std.testing.expectError(error.InvalidArgument, addPlain(allocator, &fx.ctx, &bad_ct, &operand));
+    try std.testing.expectError(error.InvalidArgument, multiplyPlain(allocator, &fx.ctx, &bad_ct, &operand));
+    bad_ct.correction_factor = 1;
+    bad_ct.scale = 2.0;
+    try std.testing.expectError(error.InvalidArgument, addPlain(allocator, &fx.ctx, &bad_ct, &operand));
+    try std.testing.expectError(error.InvalidArgument, subPlain(allocator, &fx.ctx, &bad_ct, &operand));
+    try std.testing.expectError(error.InvalidArgument, multiplyPlain(allocator, &fx.ctx, &bad_ct, &operand));
+
+    // The operand is untouched by rejected calls.
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, operand.data);
 }

@@ -104,7 +104,11 @@ pub const Evaluator = struct {
         ct: *const ciphertext.Ciphertext,
         plain: *const plaintext.Plaintext,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.addPlain(self.allocator, self.ctx, ct, plain);
+        return switch (try self.scheme()) {
+            .bfv => bfv.addPlain(self.allocator, self.ctx, ct, plain),
+            .bgv => bgv.addPlain(self.allocator, self.ctx, ct, plain),
+            else => error.InvalidArgument,
+        };
     }
 
     pub fn subPlain(
@@ -112,7 +116,11 @@ pub const Evaluator = struct {
         ct: *const ciphertext.Ciphertext,
         plain: *const plaintext.Plaintext,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.subPlain(self.allocator, self.ctx, ct, plain);
+        return switch (try self.scheme()) {
+            .bfv => bfv.subPlain(self.allocator, self.ctx, ct, plain),
+            .bgv => bgv.subPlain(self.allocator, self.ctx, ct, plain),
+            else => error.InvalidArgument,
+        };
     }
 
     pub fn multiplyPlain(
@@ -120,7 +128,11 @@ pub const Evaluator = struct {
         ct: *const ciphertext.Ciphertext,
         plain: *const plaintext.Plaintext,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.multiplyPlain(self.allocator, self.ctx, ct, plain);
+        return switch (try self.scheme()) {
+            .bfv => bfv.multiplyPlain(self.allocator, self.ctx, ct, plain),
+            .bgv => bgv.multiplyPlain(self.allocator, self.ctx, ct, plain),
+            else => error.InvalidArgument,
+        };
     }
 
     pub fn transformToNtt(
@@ -244,6 +256,65 @@ test "Evaluator rejects mismatched levels" {
     defer evaluator.deinit();
     try std.testing.expectError(error.InvalidArgument, evaluator.add(&first, &key_level));
     try std.testing.expectError(error.InvalidArgument, evaluator.multiply(&first, &key_level));
+}
+
+test "Evaluator dispatches BGV plaintext arithmetic" {
+    const allocator = std.testing.allocator;
+    const degree = 1024;
+    const t: u64 = 65537;
+    var parms = try @import("params.zig").EncryptionParameters.init(allocator, .bgv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(degree);
+    const mods = try @import("modulus.zig").CoeffModulus.create(allocator, degree, &.{27});
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(t);
+    var ctx = try context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var keygen = try @import("key_generator.zig").KeyGenerator.init(
+        allocator,
+        &ctx,
+        .{ 5, 3, 1, 4, 9, 2, 6, 8 },
+    );
+    defer keygen.deinit();
+    var plain = try plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(degree);
+    for (plain.data, 0..) |*value, i| value.* = (i * 13 + 5) % t;
+    plain.data[degree - 1] = t - 1;
+
+    var enc = @import("encryptor.zig").Encryptor.init(allocator, &ctx, .{ 7, 5, 3, 1, 8, 6, 4, 2 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&plain);
+    defer ct.deinit();
+
+    var evaluator = Evaluator.init(allocator, &ctx);
+    defer evaluator.deinit();
+
+    var direct_sum = try bgv.addPlain(allocator, &ctx, &ct, &plain);
+    defer direct_sum.deinit();
+    var via_sum = try evaluator.addPlain(&ct, &plain);
+    defer via_sum.deinit();
+    try std.testing.expectEqualSlices(u64, direct_sum.data, via_sum.data);
+    try std.testing.expectEqual(direct_sum.correction_factor, via_sum.correction_factor);
+    try std.testing.expectEqual(direct_sum.is_ntt_form, via_sum.is_ntt_form);
+
+    var direct_diff = try bgv.subPlain(allocator, &ctx, &ct, &plain);
+    defer direct_diff.deinit();
+    var via_diff = try evaluator.subPlain(&ct, &plain);
+    defer via_diff.deinit();
+    try std.testing.expectEqualSlices(u64, direct_diff.data, via_diff.data);
+    try std.testing.expectEqual(direct_diff.correction_factor, via_diff.correction_factor);
+
+    var direct_product = try bgv.multiplyPlain(allocator, &ctx, &ct, &plain);
+    defer direct_product.deinit();
+    var via_product = try evaluator.multiplyPlain(&ct, &plain);
+    defer via_product.deinit();
+    try std.testing.expectEqualSlices(u64, direct_product.data, via_product.data);
+    try std.testing.expectEqual(direct_product.correction_factor, via_product.correction_factor);
+    try std.testing.expectEqual(direct_product.size, via_product.size);
 }
 
 test "Evaluator dispatches BGV arithmetic" {
