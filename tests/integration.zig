@@ -111,3 +111,33 @@ test "SealContext matches SEAL KAT key level" {
     try std.testing.expectEqual(q0 - raw.plain_modulus, key_data.plain_upper_half_increment[0]);
     try std.testing.expectEqual(q1 - raw.plain_modulus, key_data.plain_upper_half_increment[1]);
 }
+
+test "Plaintext load/save matches SEAL KAT bytes" {
+    const allocator = std.testing.allocator;
+    var raw = try kat.load(allocator, @embedFile("kat/bfv_p1.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(raw.plain_modulus);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var plain = try seal.plaintext.Plaintext.load(allocator, &ctx, raw.plaintext);
+    defer plain.deinit();
+    try std.testing.expect(!plain.isNttForm());
+    try std.testing.expectEqual(raw.poly_modulus_degree, plain.coeff_count);
+    try std.testing.expectEqual(@as(f64, 1.0), plain.scale);
+
+    const buffer = try allocator.alloc(u8, plain.saveSize());
+    defer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try plain.save(&writer);
+    try std.testing.expectEqual(raw.plaintext.len, writer.pos);
+    try std.testing.expectEqualSlices(u8, raw.plaintext, buffer);
+}
