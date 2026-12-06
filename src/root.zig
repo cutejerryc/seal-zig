@@ -7,6 +7,9 @@ pub const common = @import("common.zig");
 pub const security = @import("security.zig");
 pub const hash = @import("hash.zig");
 pub const random = @import("random.zig");
+pub const serialization = @import("serialization.zig");
+pub const modulus = @import("modulus.zig");
+pub const params = @import("params.zig");
 
 pub const core = struct {
     pub const uint = @import("core/uint.zig");
@@ -29,5 +32,8 @@ test {
     _ = @import("core/rns.zig");
     _ = @import("core/rnstool.zig");
     _ = @import("core/poly.zig");
+    _ = @import("serialization.zig");
+    _ = @import("modulus.zig");
+    _ = @import("params.zig");
     @import("std").testing.refAllDecls(@This());
 }

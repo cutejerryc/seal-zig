@@ -39,3 +39,30 @@ test "NTT matches SEAL KAT" {
 test {
     _ = @import("rnstool_kat.zig");
 }
+
+test "EncryptionParameters matches SEAL KAT bytes and parms_id" {
+    const allocator = std.testing.allocator;
+    var raw = try kat.load(allocator, @embedFile("kat/bfv_p1.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| {
+        mods[i] = try seal.modulus.Modulus.init(value);
+    }
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(raw.plain_modulus);
+
+    try std.testing.expectEqualSlices(u64, &raw.parms_id, &parms.parmsId());
+
+    const buffer = try allocator.alloc(u8, parms.saveSize());
+    defer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try parms.save(&writer);
+    try std.testing.expectEqual(raw.params_bytes.len, writer.pos);
+    try std.testing.expectEqualSlices(u8, raw.params_bytes, buffer);
+}
