@@ -9,6 +9,7 @@ const ciphertext = @import("ciphertext.zig");
 const plaintext = @import("plaintext.zig");
 const keys = @import("keys.zig");
 const bfv = @import("schemes/bfv.zig");
+const bgv = @import("schemes/bgv.zig");
 const ntt_form = @import("schemes/ntt_form.zig");
 
 pub const Evaluator = struct {
@@ -23,12 +24,21 @@ pub const Evaluator = struct {
         self.* = undefined;
     }
 
+    fn scheme(self: *const Evaluator) errors.Error!@import("params.zig").Scheme {
+        if (!self.ctx.parametersSet()) return error.InvalidArgument;
+        return self.ctx.keyContextData().params.scheme;
+    }
+
     pub fn add(
         self: *const Evaluator,
         a: *const ciphertext.Ciphertext,
         b: *const ciphertext.Ciphertext,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.add(self.allocator, self.ctx, a, b);
+        return switch (try self.scheme()) {
+            .bfv => bfv.add(self.allocator, self.ctx, a, b),
+            .bgv => bgv.add(self.allocator, self.ctx, a, b),
+            else => error.InvalidArgument,
+        };
     }
 
     pub fn sub(
@@ -36,21 +46,34 @@ pub const Evaluator = struct {
         a: *const ciphertext.Ciphertext,
         b: *const ciphertext.Ciphertext,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.sub(self.allocator, self.ctx, a, b);
+        return switch (try self.scheme()) {
+            .bfv => bfv.sub(self.allocator, self.ctx, a, b),
+            .bgv => bgv.sub(self.allocator, self.ctx, a, b),
+            else => error.InvalidArgument,
+        };
     }
 
     pub fn negate(
         self: *const Evaluator,
         a: *const ciphertext.Ciphertext,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.negate(self.allocator, self.ctx, a);
+        return switch (try self.scheme()) {
+            .bfv => bfv.negate(self.allocator, self.ctx, a),
+            .bgv => bgv.negate(self.allocator, self.ctx, a),
+            else => error.InvalidArgument,
+        };
     }
 
     pub fn addMany(
         self: *const Evaluator,
         cts: []const *const ciphertext.Ciphertext,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.addMany(self.allocator, self.ctx, cts);
+        if (cts.len == 0) return error.InvalidArgument;
+        return switch (try self.scheme()) {
+            .bfv => bfv.addMany(self.allocator, self.ctx, cts),
+            .bgv => bgv.addMany(self.allocator, self.ctx, cts),
+            else => error.InvalidArgument,
+        };
     }
 
     pub fn multiply(
@@ -221,4 +244,71 @@ test "Evaluator rejects mismatched levels" {
     defer evaluator.deinit();
     try std.testing.expectError(error.InvalidArgument, evaluator.add(&first, &key_level));
     try std.testing.expectError(error.InvalidArgument, evaluator.multiply(&first, &key_level));
+}
+
+test "Evaluator dispatches BGV arithmetic" {
+    const allocator = std.testing.allocator;
+    const degree = 1024;
+    const t: u64 = 65537;
+    var parms = try @import("params.zig").EncryptionParameters.init(allocator, .bgv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(degree);
+    const mods = try @import("modulus.zig").CoeffModulus.create(allocator, degree, &.{27});
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(t);
+    var ctx = try context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var keygen = try @import("key_generator.zig").KeyGenerator.init(
+        allocator,
+        &ctx,
+        .{ 4, 8, 15, 16, 23, 42, 0, 7 },
+    );
+    defer keygen.deinit();
+    var plain = try plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(degree);
+    for (plain.data, 0..) |*value, i| value.* = (i * 17 + 1) % t;
+    plain.data[degree - 1] = t - 1;
+
+    var enc = @import("encryptor.zig").Encryptor.init(allocator, &ctx, .{ 9, 8, 7, 6, 5, 4, 3, 2 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&plain);
+    defer ct.deinit();
+
+    var evaluator = Evaluator.init(allocator, &ctx);
+    defer evaluator.deinit();
+
+    var direct_sum = try bgv.add(allocator, &ctx, &ct, &ct);
+    defer direct_sum.deinit();
+    var via_sum = try evaluator.add(&ct, &ct);
+    defer via_sum.deinit();
+    try std.testing.expectEqualSlices(u64, direct_sum.data, via_sum.data);
+    try std.testing.expectEqual(direct_sum.correction_factor, via_sum.correction_factor);
+    try std.testing.expectEqual(direct_sum.is_ntt_form, via_sum.is_ntt_form);
+
+    var direct_diff = try bgv.sub(allocator, &ctx, &ct, &direct_sum);
+    defer direct_diff.deinit();
+    var via_diff = try evaluator.sub(&ct, &via_sum);
+    defer via_diff.deinit();
+    try std.testing.expectEqualSlices(u64, direct_diff.data, via_diff.data);
+    try std.testing.expectEqual(direct_diff.correction_factor, via_diff.correction_factor);
+
+    var direct_neg = try bgv.negate(allocator, &ctx, &ct);
+    defer direct_neg.deinit();
+    var via_neg = try evaluator.negate(&ct);
+    defer via_neg.deinit();
+    try std.testing.expectEqualSlices(u64, direct_neg.data, via_neg.data);
+
+    const cts = [_]*const ciphertext.Ciphertext{ &ct, &ct, &ct };
+    var direct_many = try bgv.addMany(allocator, &ctx, cts[0..]);
+    defer direct_many.deinit();
+    var via_many = try evaluator.addMany(cts[0..]);
+    defer via_many.deinit();
+    try std.testing.expectEqualSlices(u64, direct_many.data, via_many.data);
+
+    const empty = [_]*const ciphertext.Ciphertext{};
+    try std.testing.expectError(error.InvalidArgument, evaluator.addMany(empty[0..]));
 }

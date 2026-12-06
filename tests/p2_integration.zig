@@ -646,3 +646,50 @@ test "P2 BGV t-scaled noise cancels modulo t" {
     );
     try std.testing.expectEqualSlices(u64, plain.data, decrypted);
 }
+
+test "P2 BGV basic KAT addition matches SEAL" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvBasic(allocator, @embedFile("kat/p2_bgv_basic.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &fx.ctx, raw.secret_key);
+    defer secret.deinit();
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ct.deinit();
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    defer evaluator.deinit();
+    var sum = try evaluator.add(&ct, &ct);
+    defer sum.deinit();
+
+    try std.testing.expect(sum.is_ntt_form);
+    try std.testing.expectEqual(@as(f64, 1.0), sum.scale);
+    try std.testing.expectEqual(@as(u64, 1), sum.correction_factor);
+    try std.testing.expectEqualSlices(u64, &ct.parms_id, &sum.parms_id);
+
+    const buffer = try allocator.alloc(u8, sum.saveSize());
+    defer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try sum.save(&writer);
+    try std.testing.expectEqualSlices(u8, raw.add, buffer);
+
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, &secret);
+    var decrypted = try dec.decrypt(&sum);
+    defer decrypted.deinit();
+    const plain_buffer = try allocator.alloc(u8, decrypted.saveSize());
+    defer allocator.free(plain_buffer);
+    var plain_writer = seal.serialization.Writer.init(plain_buffer);
+    try decrypted.save(&plain_writer);
+    try std.testing.expectEqualSlices(u8, raw.decrypted_add_plaintext, plain_buffer);
+
+    // The Evaluator dispatch must match the direct scheme function exactly.
+    var direct = try seal.bgv.add(allocator, &fx.ctx, &ct, &ct);
+    defer direct.deinit();
+    const direct_buffer = try allocator.alloc(u8, direct.saveSize());
+    defer allocator.free(direct_buffer);
+    var direct_writer = seal.serialization.Writer.init(direct_buffer);
+    try direct.save(&direct_writer);
+    try std.testing.expectEqualSlices(u8, buffer, direct_buffer);
+}
