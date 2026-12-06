@@ -440,10 +440,10 @@ git commit -am "feat: add BGV modulus switching and exact q-to-t conversion"
 ### Task 5: BGV 加密、解密与噪声预算
 
 **Files:**
-- Modify: `src/core/rlwe.zig`, `src/encryptor.zig`, `src/decryptor.zig`, `src/key_generator.zig`, `src/evaluator.zig`
+- Modify: `src/core/rlwe.zig`, `src/encryptor.zig`, `src/decryptor.zig`, `src/key_generator.zig`, `src/evaluator.zig`, `src/root.zig`
 - Create: `src/schemes/bgv.zig`（本任务只放 `liftPlaintext` 与 `encryptPlaintextAdd` 辅助，后续任务扩展）
 - Create: `src/schemes/ntt_form.zig`（把 BFV 的通用 NTT/系数变换移到这里，scheme 允许 BFV/BGV；`bfv.transformToNtt/FromNtt` 改为薄包装，保持 P1 API/字节）
-- Test: 上述文件 + `tests/p2_integration.zig`（修改，追加 BGV 测试）
+- Test: 上述文件 + `tests/p2_integration.zig`（修改，追加 BGV 测试）；`src/root.zig` 导出 `bgv`，并把 `schemes/bgv.zig`、`schemes/ntt_form.zig` 加入测试导入块
 
 **Interfaces:**
 - `KeyGenerator.init` 接受 `.bfv`/`.bgv`；`createPublicKey`/`createRelinKeys` 对 BGV 复用现有逻辑（均基于 `encryptZeroSymmetric(..., true)`）。
