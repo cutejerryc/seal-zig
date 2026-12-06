@@ -122,8 +122,8 @@ test "getPowerOfTwo" {
 
 test "divideAndRound rounds half up" {
     try std.testing.expectEqual(@as(u64, 2), divideAndRound(5, 3));
-    try std.testing.expectEqual(@as(u64, 1), divideAndRound(1, 3));
-    try std.testing.expectEqual(@as(u64, 1), divideAndRound(2, 3));
+    try std.testing.expectEqual(@as(u64, 0), divideAndRound(1, 3)); // 0.333... -> 0
+    try std.testing.expectEqual(@as(u64, 1), divideAndRound(2, 3)); // 0.666... -> 1
 }
 ```
 
