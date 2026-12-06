@@ -334,8 +334,8 @@ git commit -am "feat: add GaloisTool, NAF and BFVDefault tables"
 ### Task 3: Context 允许 BGV、plain NTT 表与 galois_tool
 
 **Files:**
-- Modify: `src/context.zig`
-- Test: `src/context.zig` 内测试
+- Modify: `src/context.zig`, `tests/p2_integration.zig`
+- Test: 1–3、5、6 在 `src/context.zig` 内；4 在 `tests/p2_integration.zig`（复用 `p2_loader`）
 
 **Interfaces:**
 - `ContextData` 新字段：
@@ -359,7 +359,7 @@ galois_tool: galois.GaloisTool,
 
 - [ ] **Step 1: 写失败测试**（上述 1–3）
 - [ ] **Step 2: 修改 `build`/`deinit`，跑测试**
-- [ ] **Step 3: 补 fast-lift/parms_id 测试**
+- [ ] **Step 3: 补 fast-lift/parms_id 测试**（4 加到 `tests/p2_integration.zig`，用 KAT loader）
 - [ ] **Step 4: 提交**
 
 ```bash
