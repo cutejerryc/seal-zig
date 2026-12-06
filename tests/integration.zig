@@ -141,3 +141,38 @@ test "Plaintext load/save matches SEAL KAT bytes" {
     try std.testing.expectEqual(raw.plaintext.len, writer.pos);
     try std.testing.expectEqualSlices(u8, raw.plaintext, buffer);
 }
+
+test "Ciphertext load/save matches SEAL KAT bytes" {
+    const allocator = std.testing.allocator;
+    var raw = try kat.load(allocator, @embedFile("kat/bfv_p1.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(raw.plain_modulus);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &ctx, raw.ciphertext);
+    defer ct.deinit();
+    try std.testing.expect(!ct.is_ntt_form);
+    try std.testing.expectEqual(@as(usize, 2), ct.size);
+    try std.testing.expectEqual(raw.poly_modulus_degree, ct.poly_modulus_degree);
+    try std.testing.expectEqual(@as(usize, 1), ct.coeff_modulus_size);
+    try std.testing.expectEqual(@as(f64, 1.0), ct.scale);
+    try std.testing.expectEqual(@as(u64, 1), ct.correction_factor);
+    try std.testing.expectEqualSlices(u64, &ctx.firstParmsId(), &ct.parms_id);
+    try std.testing.expectEqual(@as(usize, 2 * 2048), ct.data.len);
+
+    const buffer = try allocator.alloc(u8, ct.saveSize());
+    defer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try ct.save(&writer);
+    try std.testing.expectEqual(raw.ciphertext.len, writer.pos);
+    try std.testing.expectEqualSlices(u8, raw.ciphertext, buffer);
+}
