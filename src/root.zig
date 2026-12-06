@@ -10,6 +10,7 @@ pub const random = @import("random.zig");
 pub const serialization = @import("serialization.zig");
 pub const modulus = @import("modulus.zig");
 pub const params = @import("params.zig");
+pub const context = @import("context.zig");
 
 pub const core = struct {
     pub const uint = @import("core/uint.zig");
@@ -35,5 +36,6 @@ test {
     _ = @import("serialization.zig");
     _ = @import("modulus.zig");
     _ = @import("params.zig");
+    _ = @import("context.zig");
     @import("std").testing.refAllDecls(@This());
 }

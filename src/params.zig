@@ -40,6 +40,16 @@ pub const EncryptionParameters = struct {
         self.* = undefined;
     }
 
+    pub fn clone(self: *const EncryptionParameters, allocator: std.mem.Allocator) errors.Error!EncryptionParameters {
+        return .{
+            .allocator = allocator,
+            .scheme = self.scheme,
+            .poly_modulus_degree = self.poly_modulus_degree,
+            .coeff_modulus = try allocator.dupe(modulus.Modulus, self.coeff_modulus),
+            .plain_modulus = self.plain_modulus,
+        };
+    }
+
     pub fn setPolyModulusDegree(self: *EncryptionParameters, degree: usize) errors.Error!void {
         if (degree != 0) {
             if (self.scheme == .none) return error.InvalidArgument;

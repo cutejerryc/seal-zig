@@ -66,3 +66,48 @@ test "EncryptionParameters matches SEAL KAT bytes and parms_id" {
     try std.testing.expectEqual(raw.params_bytes.len, writer.pos);
     try std.testing.expectEqualSlices(u8, raw.params_bytes, buffer);
 }
+
+test "SealContext matches SEAL KAT key level" {
+    const allocator = std.testing.allocator;
+    var raw = try kat.load(allocator, @embedFile("kat/bfv_p1.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(raw.plain_modulus);
+
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    try std.testing.expect(ctx.parametersSet());
+    try std.testing.expectEqualSlices(u64, &raw.parms_id, &ctx.keyParmsId());
+    try std.testing.expect(!std.mem.eql(u64, &ctx.keyParmsId(), &ctx.firstParmsId()));
+    try std.testing.expectEqual(ctx.firstParmsId(), ctx.lastParmsId());
+
+    const key_data = ctx.keyContextData();
+    try std.testing.expectEqual(@as(usize, 2), key_data.params.coeff_modulus.len);
+    try std.testing.expectEqual(raw.coeff_modulus[0], key_data.params.coeff_modulus[0].value);
+    try std.testing.expectEqual(raw.coeff_modulus[1], key_data.params.coeff_modulus[1].value);
+    try std.testing.expectEqual(@as(usize, 1), ctx.firstContextData().params.coeff_modulus.len);
+    try std.testing.expectEqual(raw.coeff_modulus[0], ctx.firstContextData().params.coeff_modulus[0].value);
+    try std.testing.expect(key_data.qualifiers.using_ntt);
+    try std.testing.expect(key_data.qualifiers.using_batching);
+    try std.testing.expect(key_data.qualifiers.using_fast_plain_lift);
+
+    const q0 = raw.coeff_modulus[0];
+    const q1 = raw.coeff_modulus[1];
+    const product: u128 = @as(u128, q0) * q1;
+    const t: u128 = raw.plain_modulus;
+    const delta = product / t;
+    try std.testing.expectEqual(@as(u64, @intCast(delta % q0)), key_data.coeff_div_plain_modulus[0]);
+    try std.testing.expectEqual(@as(u64, @intCast(delta % q1)), key_data.coeff_div_plain_modulus[1]);
+    try std.testing.expectEqual(@as(u64, @intCast(product % t)), key_data.coeff_modulus_mod_plain_modulus);
+    try std.testing.expectEqual((raw.plain_modulus + 1) / 2, key_data.plain_upper_half_threshold);
+    try std.testing.expectEqual(q0 - raw.plain_modulus, key_data.plain_upper_half_increment[0]);
+    try std.testing.expectEqual(q1 - raw.plain_modulus, key_data.plain_upper_half_increment[1]);
+}
