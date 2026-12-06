@@ -1249,6 +1249,333 @@ test "P2 BGV relinearization negative paths" {
     );
 }
 
+test "P2 BGV modswitch KAT matches modSwitchToNext" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvModswitch(allocator, @embedFile("kat/p2_bgv_modswitch.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &fx.ctx, raw.secret_key);
+    defer secret.deinit();
+    var ciphertext = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ciphertext.deinit();
+    try std.testing.expectEqual(@as(usize, 2), ciphertext.coeff_modulus_size);
+    try std.testing.expectEqual(@as(u64, 1), ciphertext.correction_factor);
+    const snapshot = try allocator.dupe(u64, ciphertext.data);
+    defer allocator.free(snapshot);
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    defer evaluator.deinit();
+    var switched = try evaluator.modSwitchToNext(&ciphertext);
+    defer switched.deinit();
+
+    try std.testing.expect(switched.is_ntt_form);
+    try std.testing.expectEqual(@as(f64, 1.0), switched.scale);
+    try std.testing.expectEqual(@as(usize, 2), switched.size);
+    try std.testing.expectEqual(@as(usize, 1), switched.coeff_modulus_size);
+    try std.testing.expectEqual(raw.correction_factor_switched, switched.correction_factor);
+    try std.testing.expectEqual(@as(u64, 65535), switched.correction_factor);
+    const next = fx.ctx.nextContextData(ciphertext.parms_id) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u64, &next.parms_id, &switched.parms_id);
+
+    const switched_bytes = try savedCiphertextBytes(allocator, &switched);
+    defer allocator.free(switched_bytes);
+    try std.testing.expectEqualSlices(u8, raw.switched, switched_bytes);
+
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, &secret);
+    var decrypted = try dec.decrypt(&switched);
+    defer decrypted.deinit();
+    const plaintext_bytes = try savedPlaintextBytes(allocator, &decrypted);
+    defer allocator.free(plaintext_bytes);
+    try std.testing.expectEqualSlices(u8, raw.decrypted_switched_plaintext, plaintext_bytes);
+    try std.testing.expectEqual(raw.noise_budget_switched, try dec.invariantNoiseBudget(&switched));
+
+    // The Evaluator dispatch must match the direct scheme function exactly.
+    var direct = try seal.bgv.modSwitchToNext(allocator, &fx.ctx, &ciphertext);
+    defer direct.deinit();
+    const direct_bytes = try savedCiphertextBytes(allocator, &direct);
+    defer allocator.free(direct_bytes);
+    try std.testing.expectEqualSlices(u8, switched_bytes, direct_bytes);
+
+    // The input ciphertext is untouched.
+    try std.testing.expectEqualSlices(u64, snapshot, ciphertext.data);
+}
+
+test "P2 BGV continuous modulus switching to the last level" {
+    const allocator = std.testing.allocator;
+    const degree = 8192;
+    const t: u64 = 65537;
+    var fx = try bgvFixtureBits(allocator, degree, &.{ 36, 36, 36, 36 }, t);
+    defer fx.deinit();
+    try std.testing.expectEqual(@as(usize, 4), fx.ctx.keyContextData().params.coeff_modulus.len);
+    const first = fx.ctx.firstContextData();
+    try std.testing.expectEqual(@as(usize, 3), first.params.coeff_modulus.len);
+    try std.testing.expectEqual(@as(usize, 1), fx.ctx.lastContextData().params.coeff_modulus.len);
+
+    var keygen = try seal.key_generator.KeyGenerator.init(
+        allocator,
+        &fx.ctx,
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    );
+    defer keygen.deinit();
+
+    var plain = try seal.plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(degree);
+    try fillTestPlaintext(&plain, t);
+
+    var enc = seal.encryptor.Encryptor.init(allocator, &fx.ctx, .{ 2, 4, 6, 8, 10, 12, 14, 16 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&plain);
+    defer ct.deinit();
+    try std.testing.expectEqualSlices(u64, &first.parms_id, &ct.parms_id);
+    try std.testing.expectEqual(@as(usize, 3), ct.coeff_modulus_size);
+    try std.testing.expectEqual(@as(u64, 1), ct.correction_factor);
+
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, keygen.secretKey());
+
+    var current = try ct.clone(allocator);
+    defer current.deinit();
+    var level = first;
+
+    var step: usize = 0;
+    while (step < 2) : (step += 1) {
+        const next = fx.ctx.nextContextData(current.parms_id) orelse
+            return error.TestUnexpectedResult;
+        const expected_cf = seal.core.mod_arith.multiplyMod(
+            current.correction_factor,
+            level.rns_tool.inv_q_last_mod_t,
+            level.params.plain_modulus.value,
+        );
+
+        const switched = try seal.bgv.modSwitchToNext(allocator, &fx.ctx, &current);
+        current.deinit();
+        current = switched;
+
+        try std.testing.expectEqualSlices(u64, &next.parms_id, &current.parms_id);
+        try std.testing.expectEqual(next.params.coeff_modulus.len, current.coeff_modulus_size);
+        try std.testing.expect(current.is_ntt_form);
+        try std.testing.expectEqual(@as(f64, 1.0), current.scale);
+        try std.testing.expectEqual(expected_cf, current.correction_factor);
+        try std.testing.expectEqual(@as(usize, 2), current.size);
+
+        var decrypted = try dec.decrypt(&current);
+        defer decrypted.deinit();
+        try std.testing.expectEqualSlices(u64, plain.data, decrypted.data);
+
+        level = next;
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), current.coeff_modulus_size);
+    try std.testing.expectEqualSlices(u64, &fx.ctx.lastParmsId(), &current.parms_id);
+
+    // The last level cannot be switched further.
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.bgv.modSwitchToNext(allocator, &fx.ctx, &current),
+    );
+}
+
+test "P2 BGV modswitch KAT product and balanced sum match SEAL" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvModswitch(allocator, @embedFile("kat/p2_bgv_modswitch.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &fx.ctx, raw.secret_key);
+    defer secret.deinit();
+    var switched = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.switched);
+    defer switched.deinit();
+    try std.testing.expectEqual(raw.correction_factor_switched, switched.correction_factor);
+    try std.testing.expectEqual(@as(u64, 65535), switched.correction_factor);
+    try std.testing.expectEqual(@as(usize, 1), switched.coeff_modulus_size);
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    defer evaluator.deinit();
+
+    var product = try evaluator.multiply(&switched, &switched);
+    defer product.deinit();
+    try std.testing.expect(product.is_ntt_form);
+    try std.testing.expectEqual(@as(usize, 3), product.size);
+    try std.testing.expectEqual(@as(usize, 1), product.coeff_modulus_size);
+    try std.testing.expectEqualSlices(u64, &switched.parms_id, &product.parms_id);
+    const expected_product_cf = seal.core.mod_arith.multiplyMod(
+        switched.correction_factor,
+        switched.correction_factor,
+        raw.plain_modulus,
+    );
+    try std.testing.expectEqual(expected_product_cf, product.correction_factor);
+    try std.testing.expect(product.correction_factor != switched.correction_factor);
+    const product_bytes = try savedCiphertextBytes(allocator, &product);
+    defer allocator.free(product_bytes);
+    try std.testing.expectEqualSlices(u8, raw.product, product_bytes);
+
+    var sum_balanced = try evaluator.add(&switched, &product);
+    defer sum_balanced.deinit();
+    try std.testing.expect(sum_balanced.is_ntt_form);
+    try std.testing.expectEqual(@as(usize, 3), sum_balanced.size);
+    try std.testing.expectEqual(@as(usize, 1), sum_balanced.coeff_modulus_size);
+    try std.testing.expectEqual(raw.correction_factor_sum, sum_balanced.correction_factor);
+    try std.testing.expect(sum_balanced.correction_factor != switched.correction_factor);
+    const sum_bytes = try savedCiphertextBytes(allocator, &sum_balanced);
+    defer allocator.free(sum_bytes);
+    try std.testing.expectEqualSlices(u8, raw.sum_balanced, sum_bytes);
+
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, &secret);
+    var decrypted = try dec.decrypt(&sum_balanced);
+    defer decrypted.deinit();
+    const plaintext_bytes = try savedPlaintextBytes(allocator, &decrypted);
+    defer allocator.free(plaintext_bytes);
+    try std.testing.expectEqualSlices(u8, raw.decrypted_sum_plaintext, plaintext_bytes);
+    try std.testing.expectEqual(raw.noise_budget_sum, try dec.invariantNoiseBudget(&sum_balanced));
+}
+
+test "P2 BGV modswitched ciphertext save/load roundtrips" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvModswitch(allocator, @embedFile("kat/p2_bgv_modswitch.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var ciphertext = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ciphertext.deinit();
+    var switched = try seal.bgv.modSwitchToNext(allocator, &fx.ctx, &ciphertext);
+    defer switched.deinit();
+    try std.testing.expectEqual(raw.correction_factor_switched, switched.correction_factor);
+    try std.testing.expect(switched.correction_factor != 1);
+
+    const first_bytes = try savedCiphertextBytes(allocator, &switched);
+    defer allocator.free(first_bytes);
+    var loaded = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, first_bytes);
+    defer loaded.deinit();
+
+    try std.testing.expectEqual(switched.correction_factor, loaded.correction_factor);
+    try std.testing.expectEqual(switched.size, loaded.size);
+    try std.testing.expectEqual(switched.coeff_modulus_size, loaded.coeff_modulus_size);
+    try std.testing.expectEqual(switched.is_ntt_form, loaded.is_ntt_form);
+    try std.testing.expectEqualSlices(u64, &switched.parms_id, &loaded.parms_id);
+
+    const second_bytes = try savedCiphertextBytes(allocator, &loaded);
+    defer allocator.free(second_bytes);
+    try std.testing.expectEqualSlices(u8, first_bytes, second_bytes);
+}
+
+test "P2 BGV modswitch negative paths" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvModswitch(allocator, @embedFile("kat/p2_bgv_modswitch.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    defer evaluator.deinit();
+
+    var ciphertext = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ciphertext.deinit();
+    var coefficient = try ciphertext.clone(allocator);
+    defer coefficient.deinit();
+    coefficient.is_ntt_form = false;
+    try std.testing.expectError(error.InvalidArgument, evaluator.modSwitchToNext(&coefficient));
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.bgv.modSwitchToNext(allocator, &fx.ctx, &coefficient),
+    );
+
+    // The KAT switched ciphertext is already at the last level.
+    var last = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.switched);
+    defer last.deinit();
+    try std.testing.expectEqualSlices(u64, &fx.ctx.lastParmsId(), &last.parms_id);
+    try std.testing.expectError(error.InvalidArgument, evaluator.modSwitchToNext(&last));
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.bgv.modSwitchToNext(allocator, &fx.ctx, &last),
+    );
+
+    // A single-modulus context has first level == last level.
+    var single_fx = try bgvFixtureBits(allocator, 1024, &.{27}, 65537);
+    defer single_fx.deinit();
+    try std.testing.expectEqualSlices(u64, &single_fx.ctx.firstParmsId(), &single_fx.ctx.lastParmsId());
+    var single = try seal.ciphertext.Ciphertext.init(allocator);
+    defer single.deinit();
+    try single.resize(&single_fx.ctx, single_fx.ctx.firstParmsId(), 2);
+    single.is_ntt_form = true;
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.bgv.modSwitchToNext(allocator, &single_fx.ctx, &single),
+    );
+}
+
+test "P2 BFV modswitch regression through the Evaluator" {
+    const allocator = std.testing.allocator;
+    const degree = 4096;
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(degree);
+    const mods = try seal.modulus.CoeffModulus.create(allocator, degree, &.{ 50, 40, 18 });
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(65537);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+    try std.testing.expectEqual(@as(usize, 3), ctx.keyContextData().params.coeff_modulus.len);
+    const first = ctx.firstContextData();
+    try std.testing.expectEqual(@as(usize, 2), first.params.coeff_modulus.len);
+
+    var keygen = try seal.key_generator.KeyGenerator.init(
+        allocator,
+        &ctx,
+        .{ 8, 7, 6, 5, 4, 3, 2, 1 },
+    );
+    defer keygen.deinit();
+    var plain = try seal.plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(4);
+    plain.data[0] = 5;
+    plain.data[1] = 7;
+    plain.data[2] = 9;
+    plain.data[3] = 11;
+
+    var enc = seal.encryptor.Encryptor.init(allocator, &ctx, .{ 2, 4, 6, 8, 10, 12, 14, 16 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&plain);
+    defer ct.deinit();
+    try std.testing.expectEqualSlices(u64, &first.parms_id, &ct.parms_id);
+    try std.testing.expectEqual(@as(usize, 2), ct.coeff_modulus_size);
+    try std.testing.expect(!ct.is_ntt_form);
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &ctx);
+    defer evaluator.deinit();
+    var via = try evaluator.modSwitchToNext(&ct);
+    defer via.deinit();
+    try std.testing.expect(!via.is_ntt_form);
+    try std.testing.expectEqual(@as(usize, 1), via.coeff_modulus_size);
+    try std.testing.expectEqualSlices(u64, &ctx.lastParmsId(), &via.parms_id);
+    try std.testing.expectEqual(@as(u64, 1), via.correction_factor);
+
+    var direct = try seal.bfv.modSwitchToNext(allocator, &ctx, &ct);
+    defer direct.deinit();
+    const via_bytes = try savedCiphertextBytes(allocator, &via);
+    defer allocator.free(via_bytes);
+    const direct_bytes = try savedCiphertextBytes(allocator, &direct);
+    defer allocator.free(direct_bytes);
+    try std.testing.expectEqualSlices(u8, via_bytes, direct_bytes);
+
+    var dec = seal.decryptor.Decryptor.init(allocator, &ctx, keygen.secretKey());
+    var decrypted = try dec.decrypt(&via);
+    defer decrypted.deinit();
+    try std.testing.expectEqualSlices(u64, plain.data, decrypted.data);
+
+    // BFV NTT-form ciphertexts are rejected by the Evaluator dispatch.
+    var ntt_ct = try evaluator.transformToNtt(&ct);
+    defer ntt_ct.deinit();
+    try std.testing.expect(ntt_ct.is_ntt_form);
+    try std.testing.expectError(error.InvalidArgument, evaluator.modSwitchToNext(&ntt_ct));
+}
+
 test "P2 BGV keySwitchPoly negative paths" {
     const allocator = std.testing.allocator;
     var fx = try bgvFixtureBits(allocator, 1024, &.{27}, 65537);

@@ -165,7 +165,11 @@ pub const Evaluator = struct {
         self: *const Evaluator,
         ct: *const ciphertext.Ciphertext,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.modSwitchToNext(self.allocator, self.ctx, ct);
+        return switch (try self.scheme()) {
+            .bfv => bfv.modSwitchToNext(self.allocator, self.ctx, ct),
+            .bgv => bgv.modSwitchToNext(self.allocator, self.ctx, ct),
+            else => error.InvalidArgument,
+        };
     }
 };
 

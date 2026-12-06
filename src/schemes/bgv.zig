@@ -16,6 +16,7 @@ const ciphertext = @import("../ciphertext.zig");
 const plaintext = @import("../plaintext.zig");
 const keys = @import("../keys.zig");
 const ntt = @import("../core/ntt.zig");
+const views = @import("../core/views.zig");
 const mod_arith = @import("../core/mod_arith.zig");
 const rlwe = @import("../core/rlwe.zig");
 
@@ -579,6 +580,53 @@ pub fn multiply(
                 dst[c] = @intCast(acc % q);
             }
         }
+    }
+    return result;
+}
+
+/// BGV modulus switch to the next level, SEAL's `mod_switch_scale_to_next`
+/// BGV branch. Each polynomial is converted with
+/// `modTAndDivideQLastNtt`, and the correction factor becomes
+/// `cf * q_last^-1 mod t` using the current level's `rns_tool`. The output has
+/// the same size, the next level's `parms_id`, NTT form, and unit scale. The
+/// input is left untouched.
+pub fn modSwitchToNext(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+) errors.Error!ciphertext.Ciphertext {
+    const level = try validate(ctx, ct);
+    if (!ct.is_ntt_form or ct.size < 2) return error.InvalidArgument;
+    if (ct.scale != 1.0) return error.InvalidArgument;
+    const t = level.params.plain_modulus.value;
+    if (t < 2 or ct.correction_factor == 0 or ct.correction_factor >= t) {
+        return error.InvalidArgument;
+    }
+    if (std.mem.eql(u64, &ct.parms_id, &ctx.lastParmsId())) return error.InvalidArgument;
+    const next = ctx.nextContextData(ct.parms_id) orelse return error.InvalidArgument;
+    const degree = level.params.poly_modulus_degree;
+
+    const next_t = next.params.plain_modulus.value;
+    const correction_factor = mod_arith.multiplyMod(
+        ct.correction_factor,
+        level.rns_tool.inv_q_last_mod_t,
+        next_t,
+    );
+    if (correction_factor == 0 or correction_factor >= next_t) {
+        return error.InvalidArgument;
+    }
+
+    var result = try ciphertext.Ciphertext.init(allocator);
+    errdefer result.deinit();
+    try result.resize(ctx, next.parms_id, ct.size);
+    result.is_ntt_form = true;
+    result.scale = 1.0;
+    result.correction_factor = correction_factor;
+
+    for (0..ct.size) |k| {
+        const input = try views.RnsView.init(@constCast(ct.polyConst(k)), degree);
+        const output = try views.RnsView.init(result.poly(k), degree);
+        try level.rns_tool.modTAndDivideQLastNtt(input, level.ntt_tables, output);
     }
     return result;
 }
@@ -1644,6 +1692,89 @@ test "BGV multiply rejects invalid inputs" {
     var product = try multiply(allocator, &fx.ctx, &a, &scaled);
     defer product.deinit();
     try std.testing.expectEqual(@as(usize, 3), product.size);
+}
+
+test "BGV modSwitchToNext switches levels and propagates the correction factor" {
+    const allocator = std.testing.allocator;
+    const degree = 4096;
+    const t: u64 = 65537;
+    var fx = try bgvTestFixture(allocator, degree, &.{ 50, 40, 18 }, t);
+    defer fx.deinit();
+    try std.testing.expectEqual(@as(usize, 3), fx.ctx.keyContextData().params.coeff_modulus.len);
+    const first = fx.ctx.firstContextData();
+    try std.testing.expectEqual(@as(usize, 2), first.params.coeff_modulus.len);
+    const next = fx.ctx.nextContextData(first.parms_id) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), next.params.coeff_modulus.len);
+
+    var keygen = try @import("../key_generator.zig").KeyGenerator.init(
+        allocator,
+        &fx.ctx,
+        .{ 3, 1, 4, 1, 5, 9, 2, 6 },
+    );
+    defer keygen.deinit();
+
+    var plain = try plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(degree);
+    for (plain.data, 0..) |*value, i| value.* = (i * 7 + 3) % t;
+    plain.data[0] = 0;
+    plain.data[1] = 1;
+    plain.data[2] = t / 2;
+    plain.data[3] = t - 1;
+    plain.data[degree - 1] = t - 1;
+
+    var enc = @import("../encryptor.zig").Encryptor.init(allocator, &fx.ctx, .{ 2, 4, 6, 8, 10, 12, 14, 16 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&plain);
+    defer ct.deinit();
+    try std.testing.expectEqualSlices(u64, &first.parms_id, &ct.parms_id);
+    try std.testing.expectEqual(@as(usize, 2), ct.coeff_modulus_size);
+    try std.testing.expectEqual(@as(u64, 1), ct.correction_factor);
+
+    const snapshot = try allocator.dupe(u64, ct.data);
+    defer allocator.free(snapshot);
+    const expected_cf = mod_arith.multiplyMod(
+        ct.correction_factor,
+        first.rns_tool.inv_q_last_mod_t,
+        t,
+    );
+    try std.testing.expect(expected_cf != 0);
+
+    var switched = try modSwitchToNext(allocator, &fx.ctx, &ct);
+    defer switched.deinit();
+    try std.testing.expectEqualSlices(u64, &next.parms_id, &switched.parms_id);
+    try std.testing.expectEqual(@as(usize, 2), switched.size);
+    try std.testing.expectEqual(@as(usize, 1), switched.coeff_modulus_size);
+    try std.testing.expect(switched.is_ntt_form);
+    try std.testing.expectEqual(@as(f64, 1.0), switched.scale);
+    try std.testing.expectEqual(expected_cf, switched.correction_factor);
+    try std.testing.expectEqualSlices(u64, snapshot, ct.data);
+
+    var dec = @import("../decryptor.zig").Decryptor.init(allocator, &fx.ctx, keygen.secretKey());
+    var decrypted = try dec.decrypt(&switched);
+    defer decrypted.deinit();
+    try std.testing.expectEqual(degree, decrypted.data.len);
+    try std.testing.expectEqualSlices(u64, plain.data, decrypted.data);
+    try std.testing.expect(try dec.invariantNoiseBudget(&switched) > 0);
+
+    // The last level cannot be switched further.
+    try std.testing.expectError(error.InvalidArgument, modSwitchToNext(allocator, &fx.ctx, &switched));
+
+    var coefficient = try ct.clone(allocator);
+    defer coefficient.deinit();
+    coefficient.is_ntt_form = false;
+    try std.testing.expectError(error.InvalidArgument, modSwitchToNext(allocator, &fx.ctx, &coefficient));
+
+    var bad_ct = try ct.clone(allocator);
+    defer bad_ct.deinit();
+    bad_ct.scale = 2.0;
+    try std.testing.expectError(error.InvalidArgument, modSwitchToNext(allocator, &fx.ctx, &bad_ct));
+    bad_ct.scale = 1.0;
+    bad_ct.correction_factor = 0;
+    try std.testing.expectError(error.InvalidArgument, modSwitchToNext(allocator, &fx.ctx, &bad_ct));
+    bad_ct.correction_factor = t;
+    try std.testing.expectError(error.InvalidArgument, modSwitchToNext(allocator, &fx.ctx, &bad_ct));
 }
 
 test "BGV relinearize reduces size and preserves the message" {
