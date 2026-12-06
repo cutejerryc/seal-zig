@@ -1,6 +1,6 @@
-//! Thin BFV `Evaluator` facade over `schemes/bfv.zig`. P1 exposes the
-//! non-inplace arithmetic operations; P2 adds the inplace family and other
-//! schemes.
+//! Scheme-dispatching `Evaluator` facade over `schemes/bfv.zig` and
+//! `schemes/bgv.zig`. P1 exposes the non-inplace BFV arithmetic operations;
+//! P2 adds the inplace family and the BGV scheme.
 
 const std = @import("std");
 const errors = @import("errors.zig");
@@ -81,14 +81,22 @@ pub const Evaluator = struct {
         a: *const ciphertext.Ciphertext,
         b: *const ciphertext.Ciphertext,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.multiply(self.allocator, self.ctx, a, b);
+        return switch (try self.scheme()) {
+            .bfv => bfv.multiply(self.allocator, self.ctx, a, b),
+            .bgv => bgv.multiply(self.allocator, self.ctx, a, b),
+            else => error.InvalidArgument,
+        };
     }
 
     pub fn square(
         self: *const Evaluator,
         a: *const ciphertext.Ciphertext,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.square(self.allocator, self.ctx, a);
+        return switch (try self.scheme()) {
+            .bfv => bfv.square(self.allocator, self.ctx, a),
+            .bgv => bgv.square(self.allocator, self.ctx, a),
+            else => error.InvalidArgument,
+        };
     }
 
     pub fn relinearize(
@@ -96,7 +104,11 @@ pub const Evaluator = struct {
         ct: *const ciphertext.Ciphertext,
         relin_keys: *const keys.RelinKeys,
     ) errors.Error!ciphertext.Ciphertext {
-        return bfv.relinearize(self.allocator, self.ctx, ct, relin_keys);
+        return switch (try self.scheme()) {
+            .bfv => bfv.relinearize(self.allocator, self.ctx, ct, relin_keys),
+            .bgv => bgv.relinearize(self.allocator, self.ctx, ct, relin_keys),
+            else => error.InvalidArgument,
+        };
     }
 
     pub fn addPlain(

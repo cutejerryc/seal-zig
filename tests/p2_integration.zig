@@ -938,3 +938,388 @@ test "P2 BGV plaintext arithmetic on a two-limb KAT ciphertext" {
     defer dec_added2.deinit();
     try expectDecryptedModuloT(&dec_added2, expected_add);
 }
+
+fn bgvFixtureBitsNone(
+    allocator: std.mem.Allocator,
+    degree: usize,
+    coeff_bits: []const u8,
+    plain_modulus: u64,
+) !BgvFixture {
+    const mods = try seal.modulus.CoeffModulus.create(allocator, degree, coeff_bits);
+    defer allocator.free(mods);
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bgv);
+    errdefer parms.deinit();
+    try parms.setPolyModulusDegree(degree);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(plain_modulus);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .none);
+    errdefer ctx.deinit();
+    return .{ .parms = parms, .ctx = ctx };
+}
+
+/// Negacyclic product `lhs * rhs mod (X^N + 1, t)` with inputs in `[0, t)`.
+fn expectedNegacyclicProduct(
+    allocator: std.mem.Allocator,
+    degree: usize,
+    lhs: []const u64,
+    rhs: []const u64,
+    t: u64,
+) ![]u64 {
+    const out = try allocator.alloc(u64, degree);
+    errdefer allocator.free(out);
+    const t_i: i128 = @intCast(t);
+    for (0..degree) |k| {
+        var acc: i128 = 0;
+        for (0..degree) |i| {
+            const li: i128 = if (i < lhs.len) @intCast(lhs[i]) else 0;
+            if (li == 0) continue;
+            const rj_index = if (k >= i) k - i else k + degree - i;
+            const rj: i128 = if (rj_index < rhs.len) @intCast(rhs[rj_index]) else 0;
+            const term = li * rj;
+            acc += if (k >= i) term else -term;
+        }
+        out[k] = @intCast(@mod(acc, t_i));
+    }
+    return out;
+}
+
+test "P2 BGV basic KAT multiplication, square, relinearization and noise budget" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvBasic(allocator, @embedFile("kat/p2_bgv_basic.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ct.deinit();
+    const ct_snapshot = try allocator.dupe(u64, ct.data);
+    defer allocator.free(ct_snapshot);
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    defer evaluator.deinit();
+
+    var product = try evaluator.multiply(&ct, &ct);
+    defer product.deinit();
+    try std.testing.expectEqual(@as(usize, 3), product.size);
+    try std.testing.expect(product.is_ntt_form);
+    try std.testing.expectEqual(@as(f64, 1.0), product.scale);
+    try std.testing.expectEqual(@as(u64, 1), product.correction_factor);
+    try std.testing.expectEqualSlices(u64, &ct.parms_id, &product.parms_id);
+    const product_bytes = try savedCiphertextBytes(allocator, &product);
+    defer allocator.free(product_bytes);
+    try std.testing.expectEqualSlices(u8, raw.product, product_bytes);
+
+    var squared = try evaluator.square(&ct);
+    defer squared.deinit();
+    const square_bytes = try savedCiphertextBytes(allocator, &squared);
+    defer allocator.free(square_bytes);
+    try std.testing.expectEqualSlices(u8, raw.square, square_bytes);
+    try std.testing.expectEqualSlices(u8, product_bytes, square_bytes);
+
+    var direct_product = try seal.bgv.multiply(allocator, &fx.ctx, &ct, &ct);
+    defer direct_product.deinit();
+    const direct_bytes = try savedCiphertextBytes(allocator, &direct_product);
+    defer allocator.free(direct_bytes);
+    try std.testing.expectEqualSlices(u8, product_bytes, direct_bytes);
+
+    var relin_keys = try seal.keys.RelinKeys.load(allocator, &fx.ctx, raw.relin_keys);
+    defer relin_keys.deinit();
+    var relin = try evaluator.relinearize(&product, &relin_keys);
+    defer relin.deinit();
+    try std.testing.expectEqual(@as(usize, 2), relin.size);
+    try std.testing.expect(relin.is_ntt_form);
+    try std.testing.expectEqual(@as(f64, 1.0), relin.scale);
+    try std.testing.expectEqual(@as(u64, 1), relin.correction_factor);
+    try std.testing.expectEqualSlices(u64, &ct.parms_id, &relin.parms_id);
+    const relin_bytes = try savedCiphertextBytes(allocator, &relin);
+    defer allocator.free(relin_bytes);
+    try std.testing.expectEqualSlices(u8, raw.relin, relin_bytes);
+
+    var secret = try seal.keys.SecretKey.load(allocator, &fx.ctx, raw.secret_key);
+    defer secret.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, &secret);
+    var decrypted = try dec.decrypt(&relin);
+    defer decrypted.deinit();
+    const plain_bytes = try savedPlaintextBytes(allocator, &decrypted);
+    defer allocator.free(plain_bytes);
+    try std.testing.expectEqualSlices(u8, raw.decrypted_product_plaintext, plain_bytes);
+    try std.testing.expectEqual(raw.noise_budget_product_relin, try dec.invariantNoiseBudget(&relin));
+
+    // The input is untouched by multiplication and relinearization.
+    try std.testing.expectEqualSlices(u64, ct_snapshot, ct.data);
+}
+
+test "P2 BGV multi-limb multiplication and relinearization" {
+    const allocator = std.testing.allocator;
+    const degree = 2048;
+    const t: u64 = 65537;
+    var fx = try bgvFixtureBitsNone(allocator, degree, &.{ 50, 50, 50 }, t);
+    defer fx.deinit();
+    try std.testing.expectEqual(@as(usize, 2), fx.ctx.firstContextData().params.coeff_modulus.len);
+    try std.testing.expectEqual(@as(usize, 3), fx.ctx.keyContextData().params.coeff_modulus.len);
+
+    var keygen = try seal.key_generator.KeyGenerator.init(allocator, &fx.ctx, .{ 4, 1, 5, 9, 2, 6, 5, 3 });
+    defer keygen.deinit();
+
+    var message_a = try seal.plaintext.Plaintext.init(allocator);
+    defer message_a.deinit();
+    try message_a.resize(degree);
+    for (message_a.data, 0..) |*value, i| value.* = (i * 7 + 3) % t;
+
+    var message_b = try seal.plaintext.Plaintext.init(allocator);
+    defer message_b.deinit();
+    try message_b.resize(degree);
+    for (message_b.data, 0..) |*value, i| value.* = (i * 13 + 5) % t;
+
+    var enc = seal.encryptor.Encryptor.init(allocator, &fx.ctx, .{ 2, 7, 1, 8, 2, 8, 1, 8 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct_a = try enc.encryptSymmetric(&message_a);
+    defer ct_a.deinit();
+    var ct_b = try enc.encryptSymmetric(&message_b);
+    defer ct_b.deinit();
+    try std.testing.expectEqual(@as(usize, 2), ct_a.coeff_modulus_size);
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    defer evaluator.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, keygen.secretKey());
+
+    const square_expected = try expectedNegacyclicProduct(
+        allocator,
+        degree,
+        message_a.data[0..degree],
+        message_a.data[0..degree],
+        t,
+    );
+    defer allocator.free(square_expected);
+
+    var product = try evaluator.multiply(&ct_a, &ct_a);
+    defer product.deinit();
+    try std.testing.expectEqual(@as(usize, 3), product.size);
+    try std.testing.expect(product.is_ntt_form);
+    const product_snapshot = try allocator.dupe(u64, product.data);
+    defer allocator.free(product_snapshot);
+
+    var dec_product = try dec.decrypt(&product);
+    defer dec_product.deinit();
+    try expectDecryptedModuloT(&dec_product, square_expected);
+
+    var relin_keys = try keygen.createRelinKeys();
+    defer relin_keys.deinit();
+    var relin = try evaluator.relinearize(&product, &relin_keys);
+    defer relin.deinit();
+    try std.testing.expectEqual(@as(usize, 2), relin.size);
+    try std.testing.expect(relin.is_ntt_form);
+    try std.testing.expectEqual(@as(f64, 1.0), relin.scale);
+    try std.testing.expectEqual(@as(u64, 1), relin.correction_factor);
+    try std.testing.expectEqualSlices(u64, &product.parms_id, &relin.parms_id);
+    try std.testing.expectEqualSlices(u64, product_snapshot, product.data);
+
+    var dec_relin = try dec.decrypt(&relin);
+    defer dec_relin.deinit();
+    try expectDecryptedModuloT(&dec_relin, square_expected);
+    const budget = try dec.invariantNoiseBudget(&relin);
+    try std.testing.expect(budget > 0);
+
+    // Multiplication commutes byte-for-byte, and square matches multiply(a,a).
+    var ab = try evaluator.multiply(&ct_a, &ct_b);
+    defer ab.deinit();
+    var ba = try evaluator.multiply(&ct_b, &ct_a);
+    defer ba.deinit();
+    const ab_bytes = try savedCiphertextBytes(allocator, &ab);
+    defer allocator.free(ab_bytes);
+    const ba_bytes = try savedCiphertextBytes(allocator, &ba);
+    defer allocator.free(ba_bytes);
+    try std.testing.expectEqualSlices(u8, ab_bytes, ba_bytes);
+
+    var aa = try evaluator.multiply(&ct_a, &ct_a);
+    defer aa.deinit();
+    var squared = try evaluator.square(&ct_a);
+    defer squared.deinit();
+    const aa_bytes = try savedCiphertextBytes(allocator, &aa);
+    defer allocator.free(aa_bytes);
+    const squared_bytes = try savedCiphertextBytes(allocator, &squared);
+    defer allocator.free(squared_bytes);
+    try std.testing.expectEqualSlices(u8, aa_bytes, squared_bytes);
+    try std.testing.expectEqualSlices(u64, product.data, aa.data);
+
+    // The product of two distinct fresh ciphertexts decrypts to the
+    // negacyclic product of the two messages.
+    const product_expected = try expectedNegacyclicProduct(
+        allocator,
+        degree,
+        message_a.data[0..degree],
+        message_b.data[0..degree],
+        t,
+    );
+    defer allocator.free(product_expected);
+    var dec_ab = try dec.decrypt(&ab);
+    defer dec_ab.deinit();
+    try expectDecryptedModuloT(&dec_ab, product_expected);
+}
+
+test "P2 BGV relinearization negative paths" {
+    const allocator = std.testing.allocator;
+    const degree = 2048;
+    const t: u64 = 65537;
+    var fx = try bgvFixtureBits(allocator, degree, &.{ 27, 27 }, t);
+    defer fx.deinit();
+
+    var keygen = try seal.key_generator.KeyGenerator.init(allocator, &fx.ctx, .{ 9, 8, 7, 6, 5, 4, 3, 2 });
+    defer keygen.deinit();
+
+    var plain = try seal.plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(degree);
+    for (plain.data, 0..) |*value, i| value.* = (i * 17 + 1) % t;
+
+    var enc = seal.encryptor.Encryptor.init(allocator, &fx.ctx, .{ 3, 1, 4, 1, 5, 9, 2, 6 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&plain);
+    defer ct.deinit();
+
+    var product = try seal.bgv.multiply(allocator, &fx.ctx, &ct, &ct);
+    defer product.deinit();
+    var relin_keys = try keygen.createRelinKeys();
+    defer relin_keys.deinit();
+
+    // Valid input succeeds and reduces to size 2.
+    var valid = try seal.bgv.relinearize(allocator, &fx.ctx, &product, &relin_keys);
+    defer valid.deinit();
+    try std.testing.expectEqual(@as(usize, 2), valid.size);
+
+    // Non-NTT BGV ciphertext.
+    var coefficient_product = try product.clone(allocator);
+    defer coefficient_product.deinit();
+    coefficient_product.is_ntt_form = false;
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.bgv.relinearize(allocator, &fx.ctx, &coefficient_product, &relin_keys),
+    );
+
+    // Size below three.
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.bgv.relinearize(allocator, &fx.ctx, &ct, &relin_keys),
+    );
+
+    // Not at the first data level.
+    var key_level = try seal.ciphertext.Ciphertext.init(allocator);
+    defer key_level.deinit();
+    try key_level.resize(&fx.ctx, fx.ctx.keyParmsId(), 3);
+    key_level.is_ntt_form = true;
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.bgv.relinearize(allocator, &fx.ctx, &key_level, &relin_keys),
+    );
+
+    // Wrong key level and a missing key group.
+    var empty_relin = try seal.keys.RelinKeys.init(allocator);
+    defer empty_relin.deinit();
+    try std.testing.expectError(
+        error.InvalidKey,
+        seal.bgv.relinearize(allocator, &fx.ctx, &product, &empty_relin),
+    );
+
+    var short_group = try seal.keys.RelinKeys.init(allocator);
+    defer short_group.deinit();
+    short_group.inner.parms_id = fx.ctx.keyParmsId();
+    allocator.free(short_group.inner.keys);
+    short_group.inner.keys = try allocator.alloc([]seal.keys.PublicKey, 1);
+    short_group.inner.keys[0] = try allocator.alloc(seal.keys.PublicKey, 0);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.bgv.relinearize(allocator, &fx.ctx, &product, &short_group),
+    );
+
+    // Invalid scale and correction factor.
+    var bad_scale = try product.clone(allocator);
+    defer bad_scale.deinit();
+    bad_scale.scale = 2.0;
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.bgv.relinearize(allocator, &fx.ctx, &bad_scale, &relin_keys),
+    );
+    bad_scale.scale = 1.0;
+    bad_scale.correction_factor = 0;
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.bgv.relinearize(allocator, &fx.ctx, &bad_scale, &relin_keys),
+    );
+}
+
+test "P2 BGV keySwitchPoly negative paths" {
+    const allocator = std.testing.allocator;
+    var fx = try bgvFixtureBits(allocator, 1024, &.{27}, 65537);
+    defer fx.deinit();
+    const level = fx.ctx.firstContextData();
+    const degree = level.params.poly_modulus_degree;
+    const decomp = level.params.coeff_modulus.len;
+    try std.testing.expectEqual(@as(usize, 1), decomp);
+
+    const target = try allocator.alloc(u64, degree * decomp);
+    defer allocator.free(target);
+    @memset(target, 0);
+
+    var valid_shape = try seal.keys.KSwitchKeys.init(allocator);
+    defer valid_shape.deinit();
+    valid_shape.parms_id = fx.ctx.keyParmsId();
+    allocator.free(valid_shape.keys);
+    valid_shape.keys = try allocator.alloc([]seal.keys.PublicKey, 1);
+    valid_shape.keys[0] = try allocator.alloc(seal.keys.PublicKey, 1);
+    valid_shape.keys[0][0] = try seal.keys.PublicKey.init(allocator);
+
+    // Wrong data level (key level instead of first data level).
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.core.rlwe.keySwitchPoly(allocator, &fx.ctx, fx.ctx.keyParmsId(), target, &valid_shape, 0),
+    );
+
+    // Key index out of range.
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.core.rlwe.keySwitchPoly(allocator, &fx.ctx, fx.ctx.firstParmsId(), target, &valid_shape, 1),
+    );
+
+    // Target length must be N * decomp.
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.core.rlwe.keySwitchPoly(
+            allocator,
+            &fx.ctx,
+            fx.ctx.firstParmsId(),
+            target[0 .. target.len - 1],
+            &valid_shape,
+            0,
+        ),
+    );
+
+    // Wrong key set level.
+    var wrong_level = try seal.keys.KSwitchKeys.init(allocator);
+    defer wrong_level.deinit();
+    wrong_level.parms_id = fx.ctx.firstParmsId();
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.core.rlwe.keySwitchPoly(allocator, &fx.ctx, fx.ctx.firstParmsId(), target, &wrong_level, 0),
+    );
+
+    // Key group shorter than the decomposition modulus count.
+    var short_group = try seal.keys.KSwitchKeys.init(allocator);
+    defer short_group.deinit();
+    short_group.parms_id = fx.ctx.keyParmsId();
+    allocator.free(short_group.keys);
+    short_group.keys = try allocator.alloc([]seal.keys.PublicKey, 1);
+    short_group.keys[0] = try allocator.alloc(seal.keys.PublicKey, 0);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.core.rlwe.keySwitchPoly(allocator, &fx.ctx, fx.ctx.firstParmsId(), target, &short_group, 0),
+    );
+
+    // Well-formed sizes reach public-key validation, which rejects the empty
+    // public key.
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.core.rlwe.keySwitchPoly(allocator, &fx.ctx, fx.ctx.firstParmsId(), target, &valid_shape, 0),
+    );
+}

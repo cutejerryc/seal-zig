@@ -1,6 +1,7 @@
-//! BGV scheme helpers. Task 5 only needs the signed plaintext lift and the
-//! fresh-ciphertext plaintext addition used by `Encryptor`; later tasks add
-//! the evaluator operations.
+//! BGV scheme operations. The signed plaintext lift and fresh-ciphertext
+//! plaintext addition feed `Encryptor`; the evaluator layer adds ciphertext
+//! add/sub/negate, NTT tensor-product multiplication, and relinearization
+//! through the BGV branch of `core.rlwe.keySwitchPoly`.
 //!
 //! In BGV the plaintext is embedded directly into `R_q`: a coefficient `p` is
 //! lifted to `p` when it is in the lower half of `R_t`, and to `p - t`
@@ -13,8 +14,10 @@ const limits = @import("../limits.zig");
 const context = @import("../context.zig");
 const ciphertext = @import("../ciphertext.zig");
 const plaintext = @import("../plaintext.zig");
+const keys = @import("../keys.zig");
 const ntt = @import("../core/ntt.zig");
 const mod_arith = @import("../core/mod_arith.zig");
+const rlwe = @import("../core/rlwe.zig");
 
 /// Lifts a coefficient-form plaintext to an RNS polynomial in `R_q`, one row
 /// per coefficient modulus. The result is `N * cms` words in modulus-major
@@ -528,6 +531,98 @@ pub fn addMany(
         result = next;
     }
     return result;
+}
+
+/// BGV multiplication of two NTT-form ciphertexts (SEAL `bgv_multiply`): the
+/// tensor product of the polynomial tuples is computed pointwise modulo each
+/// coefficient modulus, with no NTT. The output has `a.size + b.size - 1`
+/// components, unit scale, and `cf1 * cf2 mod t`.
+pub fn multiply(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    a: *const ciphertext.Ciphertext,
+    b: *const ciphertext.Ciphertext,
+) errors.Error!ciphertext.Ciphertext {
+    const level = try validatePair(ctx, a, b);
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    const t = level.params.plain_modulus.value;
+    const dest_size = a.size + b.size - 1;
+    if (dest_size > limits.max_ciphertext_size) return error.InvalidArgument;
+
+    var result = try ciphertext.Ciphertext.init(allocator);
+    errdefer result.deinit();
+    try result.resize(ctx, a.parms_id, dest_size);
+    result.is_ntt_form = true;
+    result.scale = 1.0;
+    result.correction_factor = mod_arith.multiplyMod(
+        a.correction_factor,
+        b.correction_factor,
+        t,
+    );
+
+    for (0..dest_size) |k| {
+        const u_start = if (k >= b.size) k - (b.size - 1) else 0;
+        const u_end = @min(k, a.size - 1);
+        for (0..cms) |i| {
+            const q = level.params.coeff_modulus[i].value;
+            const dst = result.poly(k)[i * degree ..][0..degree];
+            for (0..degree) |c| {
+                var acc: u128 = 0;
+                var u = u_start;
+                while (u <= u_end) : (u += 1) {
+                    const v = k - u;
+                    const av = a.polyConst(u)[i * degree + c];
+                    const bv = b.polyConst(v)[i * degree + c];
+                    acc += @as(u128, av % q) * @as(u128, bv % q);
+                }
+                dst[c] = @intCast(acc % q);
+            }
+        }
+    }
+    return result;
+}
+
+/// `square(a)` is mathematically identical to `multiply(a, a)`; BGV has no
+/// separate square path, so the bytes match by construction.
+pub fn square(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    a: *const ciphertext.Ciphertext,
+) errors.Error!ciphertext.Ciphertext {
+    return multiply(allocator, ctx, a, a);
+}
+
+/// BGV relinearization: repeatedly key-switch the highest component into the
+/// first two until the ciphertext has size two, mirroring the P1 BFV loop.
+pub fn relinearize(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    relin_keys: *const keys.RelinKeys,
+) errors.Error!ciphertext.Ciphertext {
+    const level = try validate(ctx, ct);
+    if (!ct.is_ntt_form or ct.size < 3) return error.InvalidArgument;
+    if (ct.scale != 1.0) return error.InvalidArgument;
+    const t = level.params.plain_modulus.value;
+    if (ct.correction_factor == 0 or ct.correction_factor >= t) {
+        return error.InvalidArgument;
+    }
+    if (!std.mem.eql(u64, &ct.parms_id, &ctx.firstParmsId())) return error.InvalidArgument;
+    if (!std.mem.eql(u64, &relin_keys.inner.parms_id, &ctx.keyParmsId())) {
+        return error.InvalidKey;
+    }
+
+    var current = try ct.clone(allocator);
+    errdefer current.deinit();
+    while (current.size > 2) {
+        const key_index = current.size - 3;
+        if (key_index >= relin_keys.inner.keys.len) return error.InvalidKey;
+        const next = try rlwe.keySwitch(allocator, ctx, &current, &relin_keys.inner, key_index);
+        current.deinit();
+        current = next;
+    }
+    return current;
 }
 
 test "liftPlaintext applies the BGV signed lift" {
@@ -1414,4 +1509,206 @@ test "BGV plaintext arithmetic rejects invalid inputs" {
 
     // The operand is untouched by rejected calls.
     try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, operand.data);
+}
+
+test "BGV multiply and square compute NTT tensor products" {
+    const allocator = std.testing.allocator;
+    const t: u64 = 65537;
+    var fx = try bgvTestFixture(allocator, 2048, &.{ 27, 27 }, t);
+    defer fx.deinit();
+    const level = fx.ctx.firstContextData();
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    try std.testing.expectEqual(@as(usize, 1), cms);
+
+    var a = try ciphertext.Ciphertext.init(allocator);
+    defer a.deinit();
+    try a.resize(&fx.ctx, fx.ctx.firstParmsId(), 2);
+    a.is_ntt_form = true;
+    a.correction_factor = 2;
+    var b = try ciphertext.Ciphertext.init(allocator);
+    defer b.deinit();
+    try b.resize(&fx.ctx, fx.ctx.firstParmsId(), 2);
+    b.is_ntt_form = true;
+    b.correction_factor = 3;
+
+    for (0..2) |k| {
+        for (0..cms) |i| {
+            const q = level.params.coeff_modulus[i].value;
+            for (0..degree) |c| {
+                a.poly(k)[i * degree + c] = (k * 31 + i * 7 + c * 3 + 1) % q;
+                b.poly(k)[i * degree + c] = (k * 17 + i * 5 + c * 11 + 2) % q;
+            }
+        }
+    }
+
+    var product = try multiply(allocator, &fx.ctx, &a, &b);
+    defer product.deinit();
+    try std.testing.expectEqual(@as(usize, 3), product.size);
+    try std.testing.expect(product.is_ntt_form);
+    try std.testing.expectEqual(@as(f64, 1.0), product.scale);
+    try std.testing.expectEqual(@as(u64, 6), product.correction_factor);
+    try std.testing.expectEqualSlices(u64, &a.parms_id, &product.parms_id);
+
+    for (0..3) |k| {
+        for (0..cms) |i| {
+            const q = level.params.coeff_modulus[i].value;
+            for (0..degree) |c| {
+                var acc: u128 = 0;
+                var u: usize = 0;
+                while (u < 2) : (u += 1) {
+                    if (u > k or k - u >= 2) continue;
+                    const v = k - u;
+                    acc += @as(u128, a.polyConst(u)[i * degree + c]) *
+                        @as(u128, b.polyConst(v)[i * degree + c]);
+                }
+                try std.testing.expectEqual(
+                    @as(u64, @intCast(acc % q)),
+                    product.poly(k)[i * degree + c],
+                );
+            }
+        }
+    }
+
+    var aa = try multiply(allocator, &fx.ctx, &a, &a);
+    defer aa.deinit();
+    var squared = try square(allocator, &fx.ctx, &a);
+    defer squared.deinit();
+    const aa_bytes = try savedCiphertextBytes(allocator, &aa);
+    defer allocator.free(aa_bytes);
+    const square_bytes = try savedCiphertextBytes(allocator, &squared);
+    defer allocator.free(square_bytes);
+    try std.testing.expectEqualSlices(u8, aa_bytes, square_bytes);
+    try std.testing.expectEqual(@as(u64, 4), squared.correction_factor);
+    try std.testing.expectEqualSlices(u64, &a.parms_id, &squared.parms_id);
+
+    var reversed = try multiply(allocator, &fx.ctx, &b, &a);
+    defer reversed.deinit();
+    const product_bytes = try savedCiphertextBytes(allocator, &product);
+    defer allocator.free(product_bytes);
+    const reversed_bytes = try savedCiphertextBytes(allocator, &reversed);
+    defer allocator.free(reversed_bytes);
+    try std.testing.expectEqualSlices(u8, product_bytes, reversed_bytes);
+
+    // Inputs are untouched.
+    for (0..2) |k| {
+        for (0..cms) |i| {
+            const q = level.params.coeff_modulus[i].value;
+            for (0..degree) |c| {
+                try std.testing.expectEqual(
+                    @as(u64, @intCast((k * 31 + i * 7 + c * 3 + 1) % q)),
+                    a.polyConst(k)[i * degree + c],
+                );
+            }
+        }
+    }
+}
+
+test "BGV multiply rejects invalid inputs" {
+    const allocator = std.testing.allocator;
+    const t: u64 = 65537;
+    var fx = try bgvTestFixture(allocator, 2048, &.{ 27, 27 }, t);
+    defer fx.deinit();
+
+    var a = try ciphertext.Ciphertext.init(allocator);
+    defer a.deinit();
+    try a.resize(&fx.ctx, fx.ctx.firstParmsId(), 2);
+    a.is_ntt_form = true;
+    var b = try a.clone(allocator);
+    defer b.deinit();
+
+    var coefficient = try a.clone(allocator);
+    defer coefficient.deinit();
+    coefficient.is_ntt_form = false;
+    try std.testing.expectError(error.InvalidArgument, multiply(allocator, &fx.ctx, &a, &coefficient));
+    try std.testing.expectError(error.InvalidArgument, multiply(allocator, &fx.ctx, &coefficient, &a));
+
+    var key_level = try ciphertext.Ciphertext.init(allocator);
+    defer key_level.deinit();
+    try key_level.resize(&fx.ctx, fx.ctx.keyParmsId(), 2);
+    key_level.is_ntt_form = true;
+    try std.testing.expectError(error.InvalidArgument, multiply(allocator, &fx.ctx, &a, &key_level));
+
+    var scaled = try a.clone(allocator);
+    defer scaled.deinit();
+    scaled.scale = 2.0;
+    try std.testing.expectError(error.InvalidArgument, multiply(allocator, &fx.ctx, &a, &scaled));
+    scaled.scale = 1.0;
+    scaled.correction_factor = 0;
+    try std.testing.expectError(error.InvalidArgument, multiply(allocator, &fx.ctx, &a, &scaled));
+    scaled.correction_factor = t;
+    try std.testing.expectError(error.InvalidArgument, multiply(allocator, &fx.ctx, &a, &scaled));
+
+    // A valid pair still succeeds.
+    scaled.correction_factor = 1;
+    var product = try multiply(allocator, &fx.ctx, &a, &scaled);
+    defer product.deinit();
+    try std.testing.expectEqual(@as(usize, 3), product.size);
+}
+
+test "BGV relinearize reduces size and preserves the message" {
+    const allocator = std.testing.allocator;
+    const degree = 4096;
+    const t: u64 = 65537;
+    var fx = try bgvTestFixture(allocator, degree, &.{ 27, 27, 27 }, t);
+    defer fx.deinit();
+
+    var keygen = try @import("../key_generator.zig").KeyGenerator.init(
+        allocator,
+        &fx.ctx,
+        .{ 6, 5, 4, 3, 2, 1, 0, 9 },
+    );
+    defer keygen.deinit();
+
+    var message = try plaintext.Plaintext.init(allocator);
+    defer message.deinit();
+    try message.resize(degree);
+    for (message.data, 0..) |*value, i| value.* = (i * 11 + 5) % t;
+    message.data[0] = 0;
+    message.data[1] = 1;
+    message.data[degree - 1] = t - 1;
+
+    var enc = @import("../encryptor.zig").Encryptor.init(allocator, &fx.ctx, .{ 3, 1, 4, 1, 5, 9, 2, 6 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&message);
+    defer ct.deinit();
+
+    var product = try multiply(allocator, &fx.ctx, &ct, &ct);
+    defer product.deinit();
+    try std.testing.expectEqual(@as(usize, 3), product.size);
+    const snapshot = try allocator.dupe(u64, product.data);
+    defer allocator.free(snapshot);
+
+    var relin_keys = try keygen.createRelinKeys();
+    defer relin_keys.deinit();
+    var relin = try relinearize(allocator, &fx.ctx, &product, &relin_keys);
+    defer relin.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), relin.size);
+    try std.testing.expect(relin.is_ntt_form);
+    try std.testing.expectEqual(@as(f64, 1.0), relin.scale);
+    try std.testing.expectEqual(@as(u64, product.correction_factor), relin.correction_factor);
+    try std.testing.expectEqualSlices(u64, &product.parms_id, &relin.parms_id);
+    try std.testing.expectEqualSlices(u64, snapshot, product.data);
+
+    const expected = try allocator.alloc(u64, degree);
+    defer allocator.free(expected);
+    for (0..degree) |c| {
+        expected[c] = expectedProductCoefficient(degree, message.data, message.data, c, t);
+    }
+    var expected_count: usize = degree;
+    while (expected_count > 0 and expected[expected_count - 1] == 0) expected_count -= 1;
+    expected_count = @max(expected_count, 1);
+
+    var dec = @import("../decryptor.zig").Decryptor.init(allocator, &fx.ctx, keygen.secretKey());
+    var decrypted = try dec.decrypt(&relin);
+    defer decrypted.deinit();
+    try std.testing.expectEqual(expected_count, decrypted.coeff_count);
+    try std.testing.expectEqualSlices(
+        u64,
+        expected[0..expected_count],
+        decrypted.data[0..expected_count],
+    );
+    try std.testing.expect(try dec.invariantNoiseBudget(&relin) > 0);
 }

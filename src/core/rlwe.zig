@@ -1,6 +1,6 @@
 //! RLWE primitives for BFV and BGV: SEAL-compatible noise/uniform/ternary
 //! sampling, zero encryption in symmetric and asymmetric form, decryption,
-//! phase computation, and BFV relinearization key switching.
+//! phase computation, and BFV/BGV relinearization key switching.
 //!
 //! Sampling follows `seal::util::rlwe` in SEAL 4.7.3. The random stream is our
 //! Blake2xb PRNG, so generated objects are reproducible from a seed but are
@@ -553,57 +553,20 @@ fn roundedKeySwitchProduct(
     return mod_arith.multiplyMod(delta % qi, inv_qk, qi);
 }
 
-/// Switches the last component of `ct` into components 0 and 1 using the
-/// `key_index`-th key vector. This is the BFV `Evaluator::switch_key` path:
-/// the last RNS prime `qk` is the special modulus, digits are the coefficient
-/// components modulo each `q_i`, and the dot products are divided by `qk`.
-///
-/// P1 restricts the target to the first data level (where the dropped prime is
-/// the last key modulus) and to coefficient-form ciphertexts.
-pub fn keySwitch(
+fn keySwitchPolyBfv(
     allocator: std.mem.Allocator,
-    ctx: *const context.SealContext,
-    ct: *const ciphertext.Ciphertext,
-    key_set: *const keys.KSwitchKeys,
-    key_index: usize,
-) errors.Error!ciphertext.Ciphertext {
-    if (!ctx.parametersSet()) return error.InvalidArgument;
-    const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
-    if (level.params.scheme != .bfv or ct.is_ntt_form or ct.size < 3) {
-        return error.InvalidArgument;
-    }
-    if (!std.mem.eql(u64, &ct.parms_id, &ctx.firstParmsId())) return error.InvalidArgument;
-    if (!std.mem.eql(u64, &key_set.parms_id, &ctx.keyParmsId())) return error.InvalidArgument;
-    if (key_index >= key_set.keys.len) return error.InvalidArgument;
-
-    const key_data = ctx.keyContextData();
-    const degree = level.params.poly_modulus_degree;
-    const decomp = level.params.coeff_modulus.len;
-    const key_cms = key_data.params.coeff_modulus.len;
-    if (degree != key_data.params.poly_modulus_degree or decomp == 0 or decomp + 1 != key_cms) {
-        return error.InvalidArgument;
-    }
-    const key_vector = key_set.keys[key_index];
-    if (key_vector.len < decomp) return error.InvalidArgument;
-    for (key_vector[0..decomp]) |*pk| {
-        _ = try validatePublicKey(ctx, pk);
-    }
-
+    level: *const context.ContextData,
+    key_data: *const context.ContextData,
+    degree: usize,
+    decomp: usize,
+    target: []const u64,
+    key_vector: []const keys.PublicKey,
+    result: *ciphertext.Ciphertext,
+) errors.Error!void {
     var moduli_buf: [limits.max_coeff_mod_count]u64 = undefined;
     const moduli = levelModuli(level, &moduli_buf);
-    const target = ct.polyConst(ct.size - 1);
     const qk = key_data.params.coeff_modulus[decomp].value;
     const qk_half = qk >> 1;
-
-    var result = try ciphertext.Ciphertext.init(allocator);
-    errdefer result.deinit();
-    try result.resize(ctx, ct.parms_id, ct.size - 1);
-    result.is_ntt_form = false;
-    result.scale = ct.scale;
-    result.correction_factor = ct.correction_factor;
-    for (0..result.size) |k| {
-        @memcpy(result.poly(k), ct.polyConst(k));
-    }
 
     const acc = try allocator.alloc(u64, 2 * degree);
     defer allocator.free(acc);
@@ -652,18 +615,253 @@ pub fn keySwitch(
         ntt.inverse(&key_data.ntt_tables[i], acc0);
         ntt.inverse(&key_data.ntt_tables[i], acc1);
         for (0..degree) |c| {
-            const v0 = roundedKeySwitchProduct(acc0[c], last0[c], qk, qi, qk_half, inv_qk);
-            const v1 = roundedKeySwitchProduct(acc1[c], last1[c], qk, qi, qk_half, inv_qk);
-            result.poly(0)[i * degree + c] = mod_arith.addMod(
-                result.poly(0)[i * degree + c],
-                v0,
-                qi,
-            );
-            result.poly(1)[i * degree + c] = mod_arith.addMod(
-                result.poly(1)[i * degree + c],
-                v1,
-                qi,
-            );
+            result.poly(0)[i * degree + c] =
+                roundedKeySwitchProduct(acc0[c], last0[c], qk, qi, qk_half, inv_qk);
+            result.poly(1)[i * degree + c] =
+                roundedKeySwitchProduct(acc1[c], last1[c], qk, qi, qk_half, inv_qk);
+        }
+    }
+}
+
+fn keySwitchPolyBgv(
+    allocator: std.mem.Allocator,
+    level: *const context.ContextData,
+    key_data: *const context.ContextData,
+    degree: usize,
+    decomp: usize,
+    target: []const u64,
+    key_vector: []const keys.PublicKey,
+    result: *ciphertext.Ciphertext,
+) errors.Error!void {
+    const key_cms = key_data.params.coeff_modulus.len;
+    const special = key_cms - 1;
+    const t = level.params.plain_modulus.value;
+
+    // Target digits in coefficient form.
+    const t_target = try allocator.alloc(u64, decomp * degree);
+    defer allocator.free(t_target);
+    for (0..decomp) |j| {
+        const block = t_target[j * degree ..][0..degree];
+        @memcpy(block, target[j * degree ..][0..degree]);
+        ntt.inverse(&level.ntt_tables[j], block);
+    }
+
+    // Dot products: prods[k][i] is component k modulo data limb i, and
+    // t_last[k] is the special-prime product in NTT form.
+    const prods = try allocator.alloc(u64, 2 * decomp * degree);
+    defer allocator.free(prods);
+    @memset(prods, 0);
+    const t_last = try allocator.alloc(u64, 2 * degree);
+    defer allocator.free(t_last);
+    @memset(t_last, 0);
+    const digit = try allocator.alloc(u64, degree);
+    defer allocator.free(digit);
+
+    const prods0 = prods[0 .. decomp * degree];
+    const prods1 = prods[decomp * degree .. 2 * decomp * degree];
+
+    for (0..decomp + 1) |i| {
+        const key_rns = if (i == decomp) special else i;
+        const q = key_data.params.coeff_modulus[key_rns].value;
+        const table = &key_data.ntt_tables[key_rns];
+        const acc0 = if (i < decomp) prods0[i * degree ..][0..degree] else t_last[0..degree];
+        const acc1 = if (i < decomp) prods1[i * degree ..][0..degree] else t_last[degree..];
+
+        for (0..decomp) |j| {
+            // Digit j is already an NTT modulo the same modulus when j == i.
+            const src: []const u64 = if (i < decomp and j == i)
+                target[j * degree ..][0..degree]
+            else blk: {
+                for (0..degree) |c| digit[c] = t_target[j * degree + c] % q;
+                ntt.forward(table, digit);
+                break :blk digit[0..degree];
+            };
+            const pk0 = key_vector[j].ct.polyConst(0)[key_rns * degree ..][0..degree];
+            const pk1 = key_vector[j].ct.polyConst(1)[key_rns * degree ..][0..degree];
+            for (0..degree) |c| {
+                acc0[c] = mod_arith.addMod(
+                    acc0[c],
+                    mod_arith.multiplyMod(src[c], pk0[c], q),
+                    q,
+                );
+                acc1[c] = mod_arith.addMod(
+                    acc1[c],
+                    mod_arith.multiplyMod(src[c], pk1[c], q),
+                    q,
+                );
+            }
+        }
+    }
+
+    // t_last is in coefficient form modulo the special prime.
+    ntt.inverse(&key_data.ntt_tables[special], t_last[0..degree]);
+    ntt.inverse(&key_data.ntt_tables[special], t_last[degree..]);
+
+    // corr = -t_last * qk^{-1} mod t, so that t divides t_last + corr * qk.
+    const inv_qk_mod_t = key_data.rns_tool.inv_q_last_mod_t;
+    const corr = try allocator.alloc(u64, 2 * degree);
+    defer allocator.free(corr);
+    for (0..2 * degree) |c| {
+        const value = mod_arith.negateMod(t_last[c] % t, t);
+        corr[c] = mod_arith.multiplyMod(value, inv_qk_mod_t, t);
+    }
+
+    const qk = key_data.params.coeff_modulus[special].value;
+    const delta = try allocator.alloc(u64, degree);
+    defer allocator.free(delta);
+    for (0..decomp) |i| {
+        const qi = level.params.coeff_modulus[i].value;
+        const inv_qk = key_data.rns_tool.inv_q_last_mod_q[i].operand;
+        const qk_mod_qi = qk % qi;
+        for (0..2) |k| {
+            const corr_block = corr[k * degree ..][0..degree];
+            const last_block = t_last[k * degree ..][0..degree];
+            for (0..degree) |c| {
+                delta[c] = @intCast(
+                    (@as(u128, corr_block[c]) * qk_mod_qi + last_block[c]) % qi,
+                );
+            }
+            ntt.forward(&key_data.ntt_tables[i], delta);
+            const prod_block = if (k == 0)
+                prods0[i * degree ..][0..degree]
+            else
+                prods1[i * degree ..][0..degree];
+            const out = result.poly(k)[i * degree ..][0..degree];
+            for (0..degree) |c| {
+                const value = (prod_block[c] + 4 * qi - delta[c]) % qi;
+                out[c] = mod_arith.multiplyMod(@intCast(value), inv_qk, qi);
+            }
+        }
+    }
+}
+
+/// Key-switches one target polynomial into two output components using the
+/// `key_index`-th key vector. BFV targets are coefficient-form digits; BGV
+/// targets are NTT-form digits at the first data level. The result always has
+/// size two, `cf=1`, `scale=1`, and the scheme's natural form.
+pub fn keySwitchPoly(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    parms_id: context.ParmsId,
+    target: []const u64,
+    key_set: *const keys.KSwitchKeys,
+    key_index: usize,
+) errors.Error!ciphertext.Ciphertext {
+    if (!ctx.parametersSet()) return error.InvalidArgument;
+    const level = ctx.getContextData(parms_id) orelse return error.InvalidArgument;
+    const scheme = level.params.scheme;
+    if (scheme != .bfv and scheme != .bgv) return error.InvalidArgument;
+    if (!std.mem.eql(u64, &parms_id, &ctx.firstParmsId())) return error.InvalidArgument;
+    if (!std.mem.eql(u64, &key_set.parms_id, &ctx.keyParmsId())) return error.InvalidArgument;
+    if (key_index >= key_set.keys.len) return error.InvalidArgument;
+
+    const key_data = ctx.keyContextData();
+    const degree = level.params.poly_modulus_degree;
+    const decomp = level.params.coeff_modulus.len;
+    const key_cms = key_data.params.coeff_modulus.len;
+    if (degree == 0 or degree != key_data.params.poly_modulus_degree or
+        decomp == 0 or decomp + 1 != key_cms)
+    {
+        return error.InvalidArgument;
+    }
+    const expected_target_len = std.math.mul(usize, degree, decomp) catch
+        return error.InvalidArgument;
+    if (target.len != expected_target_len) return error.InvalidArgument;
+
+    const key_vector = key_set.keys[key_index];
+    if (key_vector.len < decomp) return error.InvalidArgument;
+    for (key_vector[0..decomp]) |*pk| {
+        _ = try validatePublicKey(ctx, pk);
+    }
+
+    var result = try ciphertext.Ciphertext.init(allocator);
+    errdefer result.deinit();
+    try result.resize(ctx, parms_id, 2);
+    result.scale = 1.0;
+    result.correction_factor = 1;
+    if (scheme == .bfv) {
+        result.is_ntt_form = false;
+        try keySwitchPolyBfv(
+            allocator,
+            level,
+            key_data,
+            degree,
+            decomp,
+            target,
+            key_vector,
+            &result,
+        );
+    } else {
+        result.is_ntt_form = true;
+        try keySwitchPolyBgv(
+            allocator,
+            level,
+            key_data,
+            degree,
+            decomp,
+            target,
+            key_vector,
+            &result,
+        );
+    }
+    return result;
+}
+
+/// Switches the last component of `ct` into components 0 and 1 using the
+/// `key_index`-th key vector, then drops that component. BFV coefficient-form
+/// ciphertexts keep their P1 bytes; BGV NTT-form ciphertexts use the BGV
+/// mod-down formula. P2 key switching remains restricted to the first data
+/// level.
+pub fn keySwitch(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    key_set: *const keys.KSwitchKeys,
+    key_index: usize,
+) errors.Error!ciphertext.Ciphertext {
+    if (!ctx.parametersSet()) return error.InvalidArgument;
+    const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
+    const scheme = level.params.scheme;
+    if (scheme != .bfv and scheme != .bgv) return error.InvalidArgument;
+    if (ct.size < 3) return error.InvalidArgument;
+    if (scheme == .bfv) {
+        if (ct.is_ntt_form) return error.InvalidArgument;
+    } else if (!ct.is_ntt_form) {
+        return error.InvalidArgument;
+    }
+    if (!std.mem.eql(u64, &ct.parms_id, &ctx.firstParmsId())) return error.InvalidArgument;
+
+    var switched = try keySwitchPoly(
+        allocator,
+        ctx,
+        ct.parms_id,
+        ct.polyConst(ct.size - 1),
+        key_set,
+        key_index,
+    );
+    defer switched.deinit();
+
+    var result = try ciphertext.Ciphertext.init(allocator);
+    errdefer result.deinit();
+    try result.resize(ctx, ct.parms_id, ct.size - 1);
+    result.is_ntt_form = ct.is_ntt_form;
+    result.scale = ct.scale;
+    result.correction_factor = ct.correction_factor;
+    for (0..result.size) |k| {
+        @memcpy(result.poly(k), ct.polyConst(k));
+    }
+
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+    for (0..2) |k| {
+        const addend = switched.polyConst(k);
+        const dst = result.poly(k);
+        for (0..cms) |i| {
+            const q = level.params.coeff_modulus[i].value;
+            for (0..degree) |c| {
+                const index = i * degree + c;
+                dst[index] = mod_arith.addMod(dst[index], addend[index], q);
+            }
         }
     }
     return result;
@@ -935,4 +1133,121 @@ test "key switch preserves an encoded plaintext" {
     defer after.deinit();
     try std.testing.expectEqual(@as(usize, degree), after.coeff_count);
     try std.testing.expectEqualSlices(u64, message, after.data);
+}
+
+test "BGV keySwitchPoly rejects invalid parameters" {
+    const allocator = std.testing.allocator;
+    var ctx = try bgvTestContext(allocator);
+    defer ctx.deinit();
+    const level = ctx.firstContextData();
+    const degree = level.params.poly_modulus_degree;
+    const decomp = level.params.coeff_modulus.len;
+    try std.testing.expectEqual(@as(usize, 1), decomp);
+
+    const target = try allocator.alloc(u64, degree * decomp);
+    defer allocator.free(target);
+    @memset(target, 0);
+
+    // Well-formed dimensions with an invalid (empty) public key.
+    var valid_shape = try keys.KSwitchKeys.init(allocator);
+    defer valid_shape.deinit();
+    valid_shape.parms_id = ctx.keyParmsId();
+    allocator.free(valid_shape.keys);
+    valid_shape.keys = try allocator.alloc([]keys.PublicKey, 1);
+    valid_shape.keys[0] = try allocator.alloc(keys.PublicKey, 1);
+    valid_shape.keys[0][0] = try keys.PublicKey.init(allocator);
+
+    try std.testing.expectError(
+        error.InvalidArgument,
+        keySwitchPoly(allocator, &ctx, ctx.keyParmsId(), target, &valid_shape, 0),
+    );
+    try std.testing.expectError(
+        error.InvalidArgument,
+        keySwitchPoly(allocator, &ctx, ctx.firstParmsId(), target, &valid_shape, 1),
+    );
+    try std.testing.expectError(
+        error.InvalidArgument,
+        keySwitchPoly(
+            allocator,
+            &ctx,
+            ctx.firstParmsId(),
+            target[0 .. target.len - 1],
+            &valid_shape,
+            0,
+        ),
+    );
+
+    var wrong_level = try keys.KSwitchKeys.init(allocator);
+    defer wrong_level.deinit();
+    wrong_level.parms_id = ctx.firstParmsId();
+    try std.testing.expectError(
+        error.InvalidArgument,
+        keySwitchPoly(allocator, &ctx, ctx.firstParmsId(), target, &wrong_level, 0),
+    );
+
+    var short_group = try keys.KSwitchKeys.init(allocator);
+    defer short_group.deinit();
+    short_group.parms_id = ctx.keyParmsId();
+    allocator.free(short_group.keys);
+    short_group.keys = try allocator.alloc([]keys.PublicKey, 1);
+    short_group.keys[0] = try allocator.alloc(keys.PublicKey, 0);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        keySwitchPoly(allocator, &ctx, ctx.firstParmsId(), target, &short_group, 0),
+    );
+
+    // Public-key validation rejects the empty key with otherwise valid sizes.
+    try std.testing.expectError(
+        error.InvalidArgument,
+        keySwitchPoly(allocator, &ctx, ctx.firstParmsId(), target, &valid_shape, 0),
+    );
+}
+
+test "BFV keySwitch removes only the last component" {
+    const allocator = std.testing.allocator;
+    var ctx = try testContext(allocator);
+    defer ctx.deinit();
+
+    var keygen = try @import("../key_generator.zig").KeyGenerator.init(
+        allocator,
+        &ctx,
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    );
+    defer keygen.deinit();
+    var plain = try @import("../plaintext.zig").Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(3);
+    plain.data[0] = 3;
+    plain.data[1] = 5;
+    plain.data[2] = 7;
+
+    var enc = @import("../encryptor.zig").Encryptor.init(allocator, &ctx, .{ 2, 4, 6, 8, 10, 12, 14, 16 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var ct = try enc.encryptSymmetric(&plain);
+    defer ct.deinit();
+
+    var relin = try keygen.createRelinKeys();
+    defer relin.deinit();
+
+    // Growing to four components with the extra components zero must come
+    // back as a three-component ciphertext, not always size two.
+    var wide = try ct.clone(allocator);
+    defer wide.deinit();
+    try wide.resize(&ctx, ctx.firstParmsId(), 4);
+    wide.is_ntt_form = false;
+    wide.scale = ct.scale;
+    wide.correction_factor = ct.correction_factor;
+
+    var switched = try keySwitch(allocator, &ctx, &wide, &relin.inner, 0);
+    defer switched.deinit();
+    try std.testing.expectEqual(@as(usize, 3), switched.size);
+    try std.testing.expect(!switched.is_ntt_form);
+    try std.testing.expectEqual(ct.scale, switched.scale);
+    try std.testing.expectEqual(ct.correction_factor, switched.correction_factor);
+
+    var dec = @import("../decryptor.zig").Decryptor.init(allocator, &ctx, keygen.secretKey());
+    var decrypted = try dec.decrypt(&switched);
+    defer decrypted.deinit();
+    try std.testing.expectEqualSlices(u64, &.{ 3, 5, 7 }, decrypted.data);
 }
