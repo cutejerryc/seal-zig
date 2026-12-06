@@ -11,11 +11,13 @@ pub const random = @import("random.zig");
 pub const core = struct {
     pub const uint = @import("core/uint.zig");
     pub const mod_arith = @import("core/mod_arith.zig");
+    pub const numth = @import("core/numth.zig");
 };
 
 test {
     // Pull the imported modules' tests into the `zig build test` run.
     _ = @import("core/uint.zig");
     _ = @import("core/mod_arith.zig");
+    _ = @import("core/numth.zig");
     @import("std").testing.refAllDecls(@This());
 }
