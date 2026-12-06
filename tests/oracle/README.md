@@ -1,7 +1,11 @@
 # SEAL 4.7.3 KAT oracle
 
-This directory is test-only. It links Microsoft SEAL 4.7.3 and writes
-`tests/kat/bfv_p1.json`; it is not part of the `seal-zig` library.
+This directory is test-only. It links Microsoft SEAL 4.7.3 and generates:
+
+- `tests/kat/bfv_p1.json`: end-to-end BFV scenario and NTT vectors;
+- `tests/kat/rnstool_p1.json`: deterministic `seal::util::RNSTool` vectors.
+
+Neither executable is part of the `seal-zig` library.
 
 ## Fixed scenario
 
@@ -19,6 +23,20 @@ This directory is test-only. It links Microsoft SEAL 4.7.3 and writes
 The JSON stores integers as `0x...` strings and byte blobs as lower-case hex.
 The Zig loader (`tests/kat/loader.zig`) is the consumer.
 
+## RNSTool vectors
+
+`rnstool_oracle.cpp` uses `poly_modulus_degree = 8`, `q = {17, 97}`, and
+`t = 65537`. It exercises every P1 `RNSTool` entry point, including lazy
+output and both plain and Montgomery-form inverse-NTT inputs:
+
+```bash
+./tests/oracle/build/rnstool_oracle.exe > tests/kat/rnstool_p1.json
+```
+
+The vectors pin the base construction (`m_sk`, `gamma`, B/Bsk), fast base
+extension, Shenoy-Kumaresan correction, fast floor, modulus switching,
+decryption rounding, and the scaled inverse NTT path.
+
 ## Build (Windows, MinGW)
 
 The SEAL source path should be ASCII-only on Windows; MinGW make does not
@@ -30,6 +48,7 @@ cmake -S tests/oracle -B tests/oracle/build -G "MinGW Makefiles" \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build tests/oracle/build
 ./tests/oracle/build/seal_oracle.exe bfv-scenario tests/kat/bfv_p1.json
+./tests/oracle/build/rnstool_oracle.exe > tests/kat/rnstool_p1.json
 ```
 
 If linking manually with the MinGW toolchain, add `-lbcrypt` after

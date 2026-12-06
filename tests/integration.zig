@@ -35,3 +35,7 @@ test "NTT matches SEAL KAT" {
     seal.core.ntt.forward(&tables, actual);
     try std.testing.expectEqualSlices(u64, raw.ntt_output, actual);
 }
+
+test {
+    _ = @import("rnstool_kat.zig");
+}

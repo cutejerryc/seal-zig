@@ -20,3 +20,12 @@ add_subdirectory(${SEAL_ROOT} seal_build)
 add_executable(seal_oracle oracle.cpp)
 target_include_directories(seal_oracle PRIVATE ${SEAL_ROOT}/native/src)
 target_link_libraries(seal_oracle PRIVATE seal)
+
+add_executable(rnstool_oracle rnstool_oracle.cpp)
+target_include_directories(rnstool_oracle PRIVATE ${SEAL_ROOT}/native/src)
+target_link_libraries(rnstool_oracle PRIVATE seal)
+
+if(WIN32)
+    target_link_libraries(seal_oracle PRIVATE bcrypt)
+    target_link_libraries(rnstool_oracle PRIVATE bcrypt)
+endif()
