@@ -156,15 +156,15 @@ hash/random ──────────────────────�
 **内容**
 
 - Miller-Rabin 素性测试（确定性基组覆盖 64 位）。
-- `CoeffModulus::Create(N, bit_sizes)` 的等价：生成 ≡1 mod 2N 的 NTT 友好素数。
-- `PlainModulus::Batching(N, bit_size)`：生成 ≡1 mod 2N 的素数。
+- `CoeffModulus::Create(N, bit_sizes)` 的等价：按 SEAL `get_primes` 的确定性递减搜索生成 ≡1 mod 2N 的 NTT 友好素数，并保持 `bit_sizes` 的输入顺序与 `.back()` 取用顺序。
+- `PlainModulus::Batching(N, bit_size)`：等价于 `CoeffModulus::Create(N, {bit_size})[0]`。
 - 原根/单位根、CRT 组合/分解。
 - `try_invert_uint_mod`。
 
 **验收**
 
 - 生成的素数通过独立素性测试，且满足 `p ≡ 1 mod 2N`。
-- 与 SEAL `CoeffModulus::Create` 在相同参数下的**集合**一致（顺序可不同；若要求字节一致，需固定选择顺序）。
+- 与 SEAL `CoeffModulus::Create` 在相同参数下的**元素与顺序都一致**。例如 `Create(2048, {27,27}) == [134111233, 134176769]`。顺序会影响 `parms_id` 与序列化互操作，不能只比较集合。
 - 原根验证：`g^((p-1)/2) != 1` 等。
 
 **规模**：M。

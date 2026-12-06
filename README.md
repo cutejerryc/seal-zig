@@ -2,8 +2,8 @@
 
 用 **Zig 0.17.1** 重新实现 Microsoft SEAL 4.7.3 的核心同态加密能力，并在其上增加 SEAL 本身不提供的 **CKKS / BFV / BGV 自举（bootstrapping）**。
 
-> 状态：**设计阶段（Phase 0）**。当前仓库只有文档与许可证，尚未创建 `build.zig` 或任何 `src/` 代码。
-> 设计批准后才进入实现；实现计划由 `superpowers:writing-plans` 生成。
+> 状态：**设计已批准（2026-12-06），P1 实施计划已生成**。当前仓库只有文档与许可证，尚未创建 `build.zig` 或任何 `src/` 代码。
+> P1 计划见 [`docs/superpowers/plans/2026-12-06-p1-foundation-bfv-vertical-slice.md`](docs/superpowers/plans/2026-12-06-p1-foundation-bfv-vertical-slice.md)。
 
 ## 目标
 

@@ -15,9 +15,10 @@
 
 ## 当前状态
 
-- Phase 0（环境与设计）：**进行中，等待设计批准**。
-- 本轮未创建 `build.zig`、`src/`、测试或示例。
-- 下一步：设计批准后调用 `superpowers:writing-plans` 生成 P1（基础层 + BFV 垂直切片）的实施计划。
+- Phase 0（环境与设计）：**已完成，设计已批准（2026-12-06）**。
+- P1 实施计划已生成：[2026-12-06 P1 基础层 + BFV 垂直切片](superpowers/plans/2026-12-06-p1-foundation-bfv-vertical-slice.md)。
+- 尚未创建 `build.zig`、`src/`、测试或示例；等待执行方式确认。
+- 下一步：选择 subagent-driven 或 native 执行 P1 计划。
 
 ## 文档维护规则
 

@@ -1,6 +1,6 @@
 # Microsoft SEAL 4.7.3 → Zig 0.17 重构设计
 
-- 状态：**待批准**（设计门禁；批准前不进入实现）
+- 状态：**已批准（2026-12-06）**；进入实施计划阶段
 - 日期：2026-12-06
 - 参考基线：Microsoft SEAL **v4.7.3**，commit `61cc4c779e4fac2ef13f8d3daab716298d345e2e`
 - 目标工具链：**Zig 0.17.1** + ZLS 0.17.0
@@ -16,6 +16,7 @@
 - [测试与基准](../../06-testing-and-benchmarks.md)
 - [风险登记册](../../07-risks.md)
 - [术语表](../../08-glossary.md)
+- [P1 实施计划](../plans/2026-12-06-p1-foundation-bfv-vertical-slice.md)
 
 ---
 
@@ -401,7 +402,7 @@ pub const Error = error{
 
 ## 11. 批准
 
-- [ ] 同意方案 A（Zig 原生核心 + 字节级序列化 + 后期 C ABI）
-- [ ] 同意阶段顺序（P1 BFV → P2 BGV → P3 CKKS → P4 序列化/C ABI → P5 CKKS 自举 → P6 BFV/BGV 自举研究）
-- [ ] 同意非目标与“非生产安全”声明
-- [ ] 同意进入下一阶段：`superpowers:writing-plans` 生成实施计划
+- [x] 同意方案 A（Zig 原生核心 + 字节级序列化 + 后期 C ABI）
+- [x] 同意阶段顺序（P1 BFV → P2 BGV → P3 CKKS → P4 序列化/C ABI → P5 CKKS 自举 → P6 BFV/BGV 自举研究）
+- [x] 同意非目标与“非生产安全”声明
+- [x] 同意进入下一阶段：`superpowers:writing-plans` 生成实施计划
