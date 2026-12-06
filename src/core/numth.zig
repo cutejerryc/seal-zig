@@ -62,9 +62,12 @@ pub fn isPrime(value: u64) bool {
 ///
 /// The modulus must be prime: `a^((prime - 1) / degree)` is only guaranteed to
 /// have order `degree` in the cyclic multiplicative group of a prime field.
-/// SEAL disables batching for composite plain moduli, so we reject them
-/// instead of running an unbounded candidate scan (which would never
-/// terminate for composites with no element of the required order).
+/// SEAL's documented batching contract requires a prime plain modulus; this
+/// implementation deterministically rejects composite moduli rather than
+/// relying on SEAL's 100-attempt random search, which may fail to find a root.
+/// Rejecting up front also avoids an unbounded candidate scan equivalent,
+/// which would never terminate for composites with no element of the required
+/// order.
 pub fn tryMinimalPrimitiveRoot(degree: u64, prime: u64) ?u64 {
     if (degree < 2 or !std.math.isPowerOfTwo(degree)) return null;
     if (prime < 3 or (prime & 1) == 0) return null;
@@ -156,6 +159,8 @@ test "minimal primitive root rejects composite moduli" {
     // Divisor condition holds, but the prime-field construction does not apply.
     try std.testing.expectEqual(@as(?u64, null), tryMinimalPrimitiveRoot(4, 25));
     try std.testing.expectEqual(@as(?u64, null), tryMinimalPrimitiveRoot(4, 9));
+    // 85 = 5 * 17: 4 | 84, and the old scan returned 13 here.
+    try std.testing.expectEqual(@as(?u64, null), tryMinimalPrimitiveRoot(4, 85));
 
     // Regression: 524521 * 538457, composite with (t - 1) % 8192 == 0.
     // Before the primality check this candidate scan never terminated.
