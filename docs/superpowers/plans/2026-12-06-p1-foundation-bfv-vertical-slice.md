@@ -946,8 +946,8 @@ git commit -m "feat: add RNS bases and base conversion"
   - `rnstool.RnsTool.fastFloor(self, input: RnsView, output: RnsView) void`
   - `rnstool.RnsTool.fastbconvMTilde(self, input: RnsView, output: RnsView) void`
   - `rnstool.RnsTool.fastbconvMTildeSmMrq(self, input: RnsView, output: RnsView, lazy_output: bool) void`
-  - `rnstool.RnsTool.inverseNttMultiplyTFastFloorFastbconvSk(self, input: RnsView, output: RnsView) void`
-  - `rnstool.RnsTool.divideAndRoundQLast(self, input: RnsView, output: PolyView) void`
+  - `rnstool.RnsTool.inverseNttMultiplyTFastFloorFastbconvSk(self, input_q: RnsView, input_Bsk: RnsView, base_q_ntt_tables: []const NttTables, input_montgomery_form: bool, output: RnsView) void`
+  - `rnstool.RnsTool.divideAndRoundQLast(self, input: RnsView, output: RnsView) void`（output 基大小为 q.size()-1）
   - `rnstool.RnsTool.decryptScaleAndRound(self, phase: RnsView, output: PolyView) void`
 
 - [ ] **Step 1: 写失败测试**
