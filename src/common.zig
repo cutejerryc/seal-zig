@@ -57,6 +57,51 @@ pub fn divideAndRound(numerator: u64, denominator: u64) u64 {
     return sum / denominator;
 }
 
+/// Reverses the low `bits` bits of `value`, ignoring the remaining high bits.
+/// Mirrors SEAL `util::reverse_bits`; `bits` is at most 63 here because the
+/// Galois tables only need `log2(coeff_count) + 1 <= 16`.
+pub fn reverseBits(value: u64, bits: u6) u64 {
+    var result: u64 = 0;
+    var input = value;
+    var i: u6 = 0;
+    while (i < bits) : (i += 1) {
+        result = (result << 1) | (input & 1);
+        input >>= 1;
+    }
+    return result;
+}
+
+/// Returns the non-adjacent form of `value` as signed powers of two, with the
+/// zeros omitted: `naf(3) == [-1, 4]`, `naf(-3) == [1, -4]`, `naf(0) == []`.
+/// Mirrors SEAL `util/numth.h`; the magnitude is computed in unsigned
+/// arithmetic so `minInt(i32)` cannot overflow. Caller owns the slice.
+pub fn naf(allocator: std.mem.Allocator, value: i32) Error![]i64 {
+    var terms = std.ArrayList(i64).empty;
+    errdefer terms.deinit(allocator);
+
+    const sign = value < 0;
+    var magnitude: u32 = if (value < 0)
+        0 -% @as(u32, @bitCast(value))
+    else
+        @as(u32, @intCast(value));
+
+    var i: u6 = 0;
+    while (magnitude != 0) : (i += 1) {
+        const digit: i32 = if ((magnitude & 1) != 0)
+            2 - @as(i32, @intCast(magnitude & 0x3))
+        else
+            0;
+        // `digit` is -1, 0 or 1; wrapping subtraction implements SEAL's
+        // unsigned `magnitude - zi`.
+        magnitude = (magnitude -% @as(u32, @bitCast(digit))) >> 1;
+        if (digit != 0) {
+            const signed: i64 = if (sign) -@as(i64, digit) else @as(i64, digit);
+            try terms.append(allocator, signed * (@as(i64, 1) << i));
+        }
+    }
+    return terms.toOwnedSlice(allocator);
+}
+
 test "addSafe rejects overflow" {
     try std.testing.expectError(error.InvalidArgument, addSafe(std.math.maxInt(usize), 1));
     try std.testing.expectEqual(@as(usize, 7), try addSafe(3, 4));
@@ -83,4 +128,43 @@ test "divideAndRound rounds half up" {
     try std.testing.expectEqual(@as(u64, 2), divideAndRound(5, 3));
     try std.testing.expectEqual(@as(u64, 0), divideAndRound(1, 3));
     try std.testing.expectEqual(@as(u64, 1), divideAndRound(2, 3));
+}
+
+test "reverseBits reverses the low bits" {
+    try std.testing.expectEqual(@as(u64, 1), reverseBits(1, 1));
+    try std.testing.expectEqual(@as(u64, 8), reverseBits(1, 4));
+    try std.testing.expectEqual(@as(u64, 0b1011), reverseBits(0b1101, 4));
+    try std.testing.expectEqual(@as(u64, 0x8000), reverseBits(1, 16));
+    try std.testing.expectEqual(@as(u64, 0), reverseBits(0, 12));
+    try std.testing.expectEqual(@as(u64, 1), reverseBits(@as(u64, 1) << 62, 63));
+    try std.testing.expectEqual(
+        @as(u64, std.math.maxInt(u64) >> 1),
+        reverseBits(std.math.maxInt(u64) >> 1, 63),
+    );
+}
+
+test "naf returns signed non-adjacent form terms" {
+    const allocator = std.testing.allocator;
+    const cases = .{
+        .{ @as(i32, 3), &[_]i64{ -1, 4 } },
+        .{ @as(i32, -3), &[_]i64{ 1, -4 } },
+        .{ @as(i32, 0), &[_]i64{} },
+        .{ @as(i32, 1), &[_]i64{1} },
+        .{ @as(i32, 2), &[_]i64{2} },
+        .{ @as(i32, 5), &[_]i64{ 1, 4 } },
+        .{ @as(i32, 7), &[_]i64{ -1, 8 } },
+        .{ @as(i32, -7), &[_]i64{ 1, -8 } },
+        .{ @as(i32, std.math.minInt(i32)), &[_]i64{-(@as(i64, 1) << 31)} },
+        .{ @as(i32, std.math.maxInt(i32)), &[_]i64{ -1, @as(i64, 1) << 31 } },
+    };
+
+    inline for (cases) |case| {
+        const terms = try naf(allocator, case[0]);
+        defer allocator.free(terms);
+        try std.testing.expectEqualSlices(i64, case[1], terms);
+
+        var recovered: i64 = 0;
+        for (terms) |term| recovered += term;
+        try std.testing.expectEqual(@as(i64, case[0]), recovered);
+    }
 }

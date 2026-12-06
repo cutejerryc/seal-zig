@@ -12,6 +12,7 @@ const limits = @import("limits.zig");
 const serialization = @import("serialization.zig");
 const numth = @import("core/numth.zig");
 const uint = @import("core/uint.zig");
+const security = @import("security.zig");
 
 pub const Modulus = struct {
     value: u64,
@@ -106,7 +107,76 @@ pub const CoeffModulus = struct {
         }
         return result;
     }
+
+    /// SEAL `CoeffModulus::BFVDefault`: the fixed default coefficient moduli
+    /// from `util/globals.cpp` for the requested security level. Caller owns
+    /// the returned slice. `none` and unsupported degrees are rejected.
+    pub fn bfvDefault(
+        allocator: std.mem.Allocator,
+        poly_modulus_degree: usize,
+        sec_level: security.SecLevel,
+    ) errors.Error![]Modulus {
+        const table = bfvDefaultTable(poly_modulus_degree, sec_level) orelse
+            return error.InvalidArgument;
+        const result = try allocator.alloc(Modulus, table.len);
+        errdefer allocator.free(result);
+        for (table, 0..) |value, i| result[i] = try Modulus.init(value);
+        return result;
+    }
 };
+
+fn bfvDefaultTable(poly_modulus_degree: usize, sec_level: security.SecLevel) ?[]const u64 {
+    return switch (sec_level) {
+        .none => null,
+        .tc128 => switch (poly_modulus_degree) {
+            1024 => &[_]u64{0x7e00001},
+            2048 => &[_]u64{0x3fffffff000001},
+            4096 => &[_]u64{ 0xffffee001, 0xffffc4001, 0x1ffffe0001 },
+            8192 => &[_]u64{ 0x7fffffd8001, 0x7fffffc8001, 0xfffffffc001, 0xffffff6c001, 0xfffffebc001 },
+            16384 => &[_]u64{
+                0xfffffffd8001,  0xfffffffa0001,  0xfffffff00001,  0x1fffffff68001, 0x1fffffff50001,
+                0x1ffffffee8001, 0x1ffffffea0001, 0x1ffffffe88001, 0x1ffffffe48001,
+            },
+            32768 => &[_]u64{
+                0x7fffffffe90001, 0x7fffffffbf0001, 0x7fffffffbd0001, 0x7fffffffba0001, 0x7fffffffaa0001,
+                0x7fffffffa50001, 0x7fffffff9f0001, 0x7fffffff7e0001, 0x7fffffff770001, 0x7fffffff380001,
+                0x7fffffff330001, 0x7fffffff2d0001, 0x7fffffff170001, 0x7fffffff150001, 0x7ffffffef00001,
+                0xfffffffff70001,
+            },
+            else => null,
+        },
+        .tc192 => switch (poly_modulus_degree) {
+            1024 => &[_]u64{0x7f001},
+            2048 => &[_]u64{0x1ffffc0001},
+            4096 => &[_]u64{ 0x1ffc001, 0x1fce001, 0x1fc0001 },
+            8192 => &[_]u64{ 0x3ffffac001, 0x3ffff54001, 0x3ffff48001, 0x3ffff28001 },
+            16384 => &[_]u64{
+                0x3ffffffdf0001, 0x3ffffffd48001, 0x3ffffffd20001, 0x3ffffffd18001, 0x3ffffffcd0001,
+                0x3ffffffc70001,
+            },
+            32768 => &[_]u64{
+                0x3fffffffd60001, 0x3fffffffca0001, 0x3fffffff6d0001, 0x3fffffff5d0001, 0x3fffffff550001,
+                0x7fffffffe90001, 0x7fffffffbf0001, 0x7fffffffbd0001, 0x7fffffffba0001, 0x7fffffffaa0001,
+                0x7fffffffa50001,
+            },
+            else => null,
+        },
+        .tc256 => switch (poly_modulus_degree) {
+            1024 => &[_]u64{0x3001},
+            2048 => &[_]u64{0x1ffc0001},
+            4096 => &[_]u64{0x3ffffffff040001},
+            8192 => &[_]u64{ 0x7ffffec001, 0x7ffffb0001, 0xfffffdc001 },
+            16384 => &[_]u64{
+                0x7ffffffc8001, 0x7ffffff00001, 0x7fffffe70001, 0xfffffffd8001, 0xfffffffa0001,
+            },
+            32768 => &[_]u64{
+                0xffffffff00001,  0x1fffffffe30001, 0x1fffffffd80001, 0x1fffffffd10001, 0x1fffffffc50001,
+                0x1fffffffbf0001, 0x1fffffffb90001, 0x1fffffffb60001, 0x1fffffffa50001,
+            },
+            else => null,
+        },
+    };
+}
 
 pub const PlainModulus = struct {
     pub fn batching(
@@ -149,6 +219,71 @@ test "PlainModulus.batching" {
     const m = try PlainModulus.batching(allocator, 2048, 17);
     try std.testing.expect(m.isPrime());
     try std.testing.expectEqual(@as(u64, 0), (m.value - 1) % 4096);
+}
+
+test "CoeffModulus.bfvDefault matches SEAL 4.7.3 tables" {
+    const allocator = std.testing.allocator;
+
+    const tc128_2048 = try CoeffModulus.bfvDefault(allocator, 2048, .tc128);
+    defer allocator.free(tc128_2048);
+    try std.testing.expectEqual(@as(usize, 1), tc128_2048.len);
+    try std.testing.expectEqual(@as(u64, 0x3fffffff000001), tc128_2048[0].value);
+
+    const tc128_4096 = try CoeffModulus.bfvDefault(allocator, 4096, .tc128);
+    defer allocator.free(tc128_4096);
+    try std.testing.expectEqual(@as(usize, 3), tc128_4096.len);
+    try std.testing.expectEqual(@as(u64, 0xffffee001), tc128_4096[0].value);
+    try std.testing.expectEqual(@as(u64, 0xffffc4001), tc128_4096[1].value);
+    try std.testing.expectEqual(@as(u64, 0x1ffffe0001), tc128_4096[2].value);
+    for (tc128_4096) |m| {
+        try std.testing.expect(m.isPrime());
+        try std.testing.expectEqual(@as(u64, 0), (m.value - 1) % 8192);
+    }
+
+    const tc192_4096 = try CoeffModulus.bfvDefault(allocator, 4096, .tc192);
+    defer allocator.free(tc192_4096);
+    try std.testing.expectEqual(@as(usize, 3), tc192_4096.len);
+    try std.testing.expectEqual(@as(u64, 0x1ffc001), tc192_4096[0].value);
+    try std.testing.expectEqual(@as(u64, 0x1fce001), tc192_4096[1].value);
+    try std.testing.expectEqual(@as(u64, 0x1fc0001), tc192_4096[2].value);
+
+    const tc256_4096 = try CoeffModulus.bfvDefault(allocator, 4096, .tc256);
+    defer allocator.free(tc256_4096);
+    try std.testing.expectEqual(@as(usize, 1), tc256_4096.len);
+    try std.testing.expectEqual(@as(u64, 0x3ffffffff040001), tc256_4096[0].value);
+}
+
+test "CoeffModulus.bfvDefault covers every SEAL degree with primes" {
+    const allocator = std.testing.allocator;
+    const degrees = [_]usize{ 1024, 2048, 4096, 8192, 16384, 32768 };
+    const levels = [_]security.SecLevel{ .tc128, .tc192, .tc256 };
+
+    for (levels) |level| {
+        for (degrees) |degree| {
+            const mods = try CoeffModulus.bfvDefault(allocator, degree, level);
+            defer allocator.free(mods);
+            try std.testing.expect(mods.len > 0);
+            for (mods) |m| {
+                try std.testing.expect(m.isPrime());
+                try std.testing.expectEqual(@as(u64, 0), (m.value - 1) % (2 * degree));
+            }
+        }
+    }
+}
+
+test "CoeffModulus.bfvDefault rejects none and unsupported degrees" {
+    try std.testing.expectError(error.InvalidArgument, CoeffModulus.bfvDefault(std.testing.allocator, 4096, .none));
+    try std.testing.expectError(error.InvalidArgument, CoeffModulus.bfvDefault(std.testing.allocator, 512, .tc128));
+    try std.testing.expectError(error.InvalidArgument, CoeffModulus.bfvDefault(std.testing.allocator, 65536, .tc256));
+    try std.testing.expectError(error.InvalidArgument, CoeffModulus.bfvDefault(std.testing.allocator, 1023, .tc192));
+}
+
+test "PlainModulus.batching(4096, 17) is 114689" {
+    const allocator = std.testing.allocator;
+    const m = try PlainModulus.batching(allocator, 4096, 17);
+    try std.testing.expectEqual(@as(u64, 114689), m.value);
+    try std.testing.expect(m.isPrime());
+    try std.testing.expectEqual(@as(u64, 0), (m.value - 1) % 8192);
 }
 
 test "Modulus save/load is a nested 24-byte object" {

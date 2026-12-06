@@ -9,6 +9,7 @@ pub const hash = @import("hash.zig");
 pub const random = @import("random.zig");
 pub const serialization = @import("serialization.zig");
 pub const modulus = @import("modulus.zig");
+pub const galois = @import("galois.zig");
 pub const params = @import("params.zig");
 pub const context = @import("context.zig");
 pub const plaintext = @import("plaintext.zig");
@@ -46,6 +47,7 @@ test {
     _ = @import("core/rlwe.zig");
     _ = @import("serialization.zig");
     _ = @import("modulus.zig");
+    _ = @import("galois.zig");
     _ = @import("params.zig");
     _ = @import("context.zig");
     _ = @import("plaintext.zig");
