@@ -53,15 +53,23 @@ pub fn isPrime(value: u64) bool {
     return true;
 }
 
-/// Returns the smallest primitive `degree`-th root of unity modulo `prime`, or
-/// null when `degree` does not divide `prime - 1`. Mirrors SEAL
+/// Returns the smallest primitive `degree`-th root of unity modulo the prime
+/// `prime`, or null when `prime` is not prime, `degree` is not a power of two,
+/// or `degree` does not divide `prime - 1`. Mirrors SEAL
 /// `try_minimal_primitive_root`: find any primitive root, then take the
 /// minimum over its odd powers. That minimum is independent of the starting
 /// root, so this is deterministic.
+///
+/// The modulus must be prime: `a^((prime - 1) / degree)` is only guaranteed to
+/// have order `degree` in the cyclic multiplicative group of a prime field.
+/// SEAL disables batching for composite plain moduli, so we reject them
+/// instead of running an unbounded candidate scan (which would never
+/// terminate for composites with no element of the required order).
 pub fn tryMinimalPrimitiveRoot(degree: u64, prime: u64) ?u64 {
     if (degree < 2 or !std.math.isPowerOfTwo(degree)) return null;
     if (prime < 3 or (prime & 1) == 0) return null;
     if ((prime - 1) % degree != 0) return null;
+    if (!isPrime(prime)) return null;
 
     const quotient = (prime - 1) / degree;
 
@@ -141,6 +149,20 @@ test "minimal primitive root" {
     try std.testing.expect(uint.powMod(g, 8, p) != 1); // 阶必须正好是 2N
     try std.testing.expect(tryMinimalPrimitiveRoot(3, p) == null);
     try std.testing.expect(tryMinimalPrimitiveRoot(32, 17) == null); // 32 ∤ 16
+    try std.testing.expectEqual(@as(?u64, 3), tryMinimalPrimitiveRoot(16, 17));
+}
+
+test "minimal primitive root rejects composite moduli" {
+    // Divisor condition holds, but the prime-field construction does not apply.
+    try std.testing.expectEqual(@as(?u64, null), tryMinimalPrimitiveRoot(4, 25));
+    try std.testing.expectEqual(@as(?u64, null), tryMinimalPrimitiveRoot(4, 9));
+
+    // Regression: 524521 * 538457, composite with (t - 1) % 8192 == 0.
+    // Before the primality check this candidate scan never terminated.
+    try std.testing.expectEqual(@as(?u64, null), tryMinimalPrimitiveRoot(8192, 282432004097));
+
+    // Prime-field positives still resolve to the SEAL-minimal root.
+    try std.testing.expectEqual(@as(?u64, 2), tryMinimalPrimitiveRoot(4, 5));
     try std.testing.expectEqual(@as(?u64, 3), tryMinimalPrimitiveRoot(16, 17));
 }
 
