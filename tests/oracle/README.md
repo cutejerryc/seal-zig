@@ -3,9 +3,13 @@
 This directory is test-only. It links Microsoft SEAL 4.7.3 and generates:
 
 - `tests/kat/bfv_p1.json`: end-to-end BFV scenario and NTT vectors;
-- `tests/kat/rnstool_p1.json`: deterministic `seal::util::RNSTool` vectors.
+- `tests/kat/rnstool_p1.json`: deterministic `seal::util::RNSTool` vectors;
+- `tests/kat/p2_bgv_basic.json`: BGV encryption, evaluation, batching, and rotations;
+- `tests/kat/p2_bgv_modswitch.json`: BGV modulus switching, correction factors, and balanced addition;
+- `tests/kat/p2_batch_bfv.json`: unsigned and signed `BatchEncoder` vectors;
+- `tests/kat/p2_galois_bfv.json`: BFV Galois keys, `apply_galois`, and rotations.
 
-Neither executable is part of the `seal-zig` library.
+None of the executables is part of the `seal-zig` library.
 
 ## Fixed scenario
 
@@ -37,6 +41,32 @@ The vectors pin the base construction (`m_sk`, `gamma`, B/Bsk), fast base
 extension, Shenoy-Kumaresan correction, fast floor, modulus switching,
 decryption rounding, and the scaled inverse NTT path.
 
+## P2 vectors
+
+`p2_oracle.cpp` writes all four P2 files into the directory given as its
+argument. Every scenario uses the same fixed Blake2xb seed as the P1 oracle
+and tc128 security. The oracle self-checks every decryption and every
+serialization round-trip, and throws instead of writing an inconsistent KAT.
+
+- `p2_bgv_basic`: BGV, `N = 4096`, `CoeffModulus::Create(4096, {50, 50})`,
+  `t = 65537`. SEAL 4.7.3's `PlainModulus::Batching(4096, 17)` returns
+  114689, so the plan's fixed `t = 65537` is set explicitly; it is
+  batching-compatible because `65537 = 1 mod 8192`.
+- `p2_bgv_modswitch`: BGV, `N = 4096`, `t = 65537`. The plan fixed
+  `{36, 36, 36}`, but at that split the mod-switched product has invariant
+  noise budget 0 and does not decrypt correctly. The coefficient modulus is
+  therefore `{60, 30, 19}` bits (tc128, SEAL reports 108 total bits) with the
+  middle prime `q1 = 536977409` chosen so that `q1^-1 mod t = 65535 = -2`.
+  The mod-switched ciphertext has budget 36, and `product` and `sum_balanced`
+  decrypt exactly. The JSON records the actual coefficient modulus values.
+- `p2_batch_bfv`: BFV, `N = 2048`, `{27, 27}`, `t = 65537`; unsigned and
+  signed `BatchEncoder` round-trips, including `+/-32768`.
+- `p2_galois_bfv`: BFV, `N = 2048`, `{27, 27}`, `t = 65537`; Galois keys for
+  steps `{1, 0}`, `rotate_rows(1)`, and `rotate_columns`.
+
+Signed values are stored as 64-bit two's-complement `0x` strings. All other
+integers are `0x` strings and all byte blobs are lower-case hex.
+
 ## Build (Windows, MinGW)
 
 The SEAL source path should be ASCII-only on Windows; MinGW make does not
@@ -49,6 +79,20 @@ cmake -S tests/oracle -B tests/oracle/build -G "MinGW Makefiles" \
 cmake --build tests/oracle/build
 ./tests/oracle/build/seal_oracle.exe bfv-scenario tests/kat/bfv_p1.json
 ./tests/oracle/build/rnstool_oracle.exe > tests/kat/rnstool_p1.json
+./tests/oracle/build/p2_oracle.exe tests/kat
+```
+
+The P2 oracle can also be built directly against an existing static SEAL
+build, without rebuilding SEAL through CMake:
+
+```bash
+g++ -std=c++17 -O2 -static \
+  -I/c/Users/Jerry/seal-ref-4.7.3/native/src \
+  -I/c/Users/Jerry/seal-build/native/src \
+  tests/oracle/p2_oracle.cpp \
+  -L/c/Users/Jerry/seal-build/lib -lseal -lbcrypt \
+  -o tests/oracle/p2_oracle.exe
+./tests/oracle/p2_oracle.exe tests/kat
 ```
 
 If linking manually with the MinGW toolchain, add `-lbcrypt` after

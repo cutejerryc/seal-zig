@@ -681,3 +681,7 @@ test "P1 negative matrix" {
     try std.testing.expect(seal.valcheck.isDataValidFor(&ct, &fx.ctx));
     try std.testing.expect(!seal.valcheck.isMetadataValidForCiphertext(&key_level, &fx.ctx));
 }
+
+test {
+    _ = @import("p2_integration.zig");
+}
