@@ -30,6 +30,16 @@ pub fn multiplyOperand(x: u64, y: Operand, modulus: u64) u64 {
     return subIfGe(low, modulus);
 }
 
+/// SEAL `multiply_uint_mod_lazy`: same Barrett product without the final
+/// conditional subtraction. For `x < modulus` the result is in `[0, 2*modulus)`;
+/// callers rely on that range to keep sums below overflow.
+pub fn multiplyOperandLazy(x: u64, y: Operand, modulus: u64) u64 {
+    std.debug.assert(modulus > 1);
+    std.debug.assert(y.operand < modulus);
+    const product_high = uint.mulWide(x, y.quotient) >> 64;
+    return y.operand *% x -% @as(u64, @truncate(product_high)) *% modulus;
+}
+
 pub fn addMod(a: u64, b: u64, modulus: u64) u64 {
     std.debug.assert(modulus > 1);
     std.debug.assert(a < modulus and b < modulus);
@@ -87,7 +97,11 @@ test "multiplyMod matches u128 reference (exhaustive for small primes)" {
             while (b < q) : (b += 1) {
                 const expected: u64 = @intCast((@as(u128, a) * b) % q);
                 try std.testing.expectEqual(expected, multiplyMod(a, b, q));
-                try std.testing.expectEqual(expected, multiplyOperand(a, precomputeOperand(b, q), q));
+                const operand = precomputeOperand(b, q);
+                try std.testing.expectEqual(expected, multiplyOperand(a, operand, q));
+                const lazy = multiplyOperandLazy(a, operand, q);
+                try std.testing.expect(lazy < 2 * q);
+                try std.testing.expectEqual(expected, lazy % q);
             }
         }
     }
@@ -102,7 +116,11 @@ test "multiplyMod matches u128 reference (sampled for 65537)" {
         const b = x % 65537;
         const expected: u64 = @intCast((@as(u128, a) * b) % 65537);
         try std.testing.expectEqual(expected, multiplyMod(a, b, 65537));
-        try std.testing.expectEqual(expected, multiplyOperand(a, precomputeOperand(b, 65537), 65537));
+        const operand = precomputeOperand(b, 65537);
+        try std.testing.expectEqual(expected, multiplyOperand(a, operand, 65537));
+        const lazy = multiplyOperandLazy(a, operand, 65537);
+        try std.testing.expect(lazy < 2 * 65537);
+        try std.testing.expectEqual(expected, lazy % 65537);
     }
 }
 

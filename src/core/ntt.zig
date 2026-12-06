@@ -27,7 +27,9 @@ pub const NttTables = struct {
     inv_root: u64,
     /// `zeta^j`, j = 0..N-1.
     psi: []mod_arith.Operand,
-    /// `N^-1 * zeta^-j`, folded for the inverse scaling step.
+    /// `zeta^-j`, j = 0..N-1.
+    psi_inv: []mod_arith.Operand,
+    /// `N^-1 * zeta^-j`, folded for the plain inverse scaling step.
     inv_psi_scaled: []mod_arith.Operand,
     /// Twiddles for the forward DIF stages, concatenated from len=N down to 2.
     dif_roots: []mod_arith.Operand,
@@ -53,6 +55,8 @@ pub const NttTables = struct {
 
         const psi = try allocator.alloc(mod_arith.Operand, degree);
         errdefer allocator.free(psi);
+        const psi_inv = try allocator.alloc(mod_arith.Operand, degree);
+        errdefer allocator.free(psi_inv);
         const inv_psi_scaled = try allocator.alloc(mod_arith.Operand, degree);
         errdefer allocator.free(inv_psi_scaled);
         const dif_roots = try allocator.alloc(mod_arith.Operand, degree - 1);
@@ -62,14 +66,19 @@ pub const NttTables = struct {
 
         // psi and N^-1 * psi^-1.
         psi[0] = mod_arith.precomputeOperand(1, modulus);
+        psi_inv[0] = mod_arith.precomputeOperand(1, modulus);
         inv_psi_scaled[0] = mod_arith.precomputeOperand(inv_degree, modulus);
         var power: u64 = 1;
-        var inv_power: u64 = inv_degree;
+        var inv_power: u64 = 1;
         for (1..degree) |j| {
             power = mod_arith.multiplyMod(power, root, modulus);
             inv_power = mod_arith.multiplyMod(inv_power, inv_root, modulus);
             psi[j] = mod_arith.precomputeOperand(power, modulus);
-            inv_psi_scaled[j] = mod_arith.precomputeOperand(inv_power, modulus);
+            psi_inv[j] = mod_arith.precomputeOperand(inv_power, modulus);
+            inv_psi_scaled[j] = mod_arith.precomputeOperand(
+                mod_arith.multiplyMod(inv_power, inv_degree, modulus),
+                modulus,
+            );
         }
 
         // Forward: DIF from len=N down to 2, twiddle wlen = omega^(N/len).
@@ -103,6 +112,7 @@ pub const NttTables = struct {
             .root = root,
             .inv_root = inv_root,
             .psi = psi,
+            .psi_inv = psi_inv,
             .inv_psi_scaled = inv_psi_scaled,
             .dif_roots = dif_roots,
             .dit_roots = dit_roots,
@@ -111,6 +121,7 @@ pub const NttTables = struct {
 
     pub fn deinit(self: *NttTables) void {
         self.allocator.free(self.psi);
+        self.allocator.free(self.psi_inv);
         self.allocator.free(self.inv_psi_scaled);
         self.allocator.free(self.dif_roots);
         self.allocator.free(self.dit_roots);
@@ -157,8 +168,34 @@ pub fn forward(tables: *const NttTables, poly: []u64) void {
 /// Inverse of `forward`; input is SEAL bit-reversed order.
 pub fn inverse(tables: *const NttTables, poly: []u64) void {
     std.debug.assert(poly.len == tables.degree);
-    const modulus = tables.modulus;
+    inverseCore(tables, poly);
+    for (poly, tables.inv_psi_scaled) |*coeff, scale| {
+        coeff.* = mod_arith.multiplyOperand(coeff.*, scale, tables.modulus);
+    }
+}
 
+/// SEAL `inverse_ntt_negacyclic_harvey_scaled`: inverse DIT followed by a
+/// caller-supplied scalar instead of `N^-1`.
+pub fn inverseScaled(tables: *const NttTables, poly: []u64, scalar: u64) void {
+    std.debug.assert(poly.len == tables.degree);
+    const modulus = tables.modulus;
+    inverseCore(tables, poly);
+
+    // SEAL folds the scalar into N^-1: result = scalar * normal_inverse.
+    const factor = mod_arith.multiplyMod(
+        scalar % modulus,
+        tables.inv_psi_scaled[0].operand,
+        modulus,
+    );
+    const factor_operand = mod_arith.precomputeOperand(factor, modulus);
+    for (poly, tables.psi_inv) |*coeff, psi_inv| {
+        const scale = mod_arith.multiplyOperand(psi_inv.operand, factor_operand, modulus);
+        coeff.* = mod_arith.multiplyMod(coeff.*, scale, modulus);
+    }
+}
+
+fn inverseCore(tables: *const NttTables, poly: []u64) void {
+    const modulus = tables.modulus;
     var offset: usize = 0;
     var len: usize = 2;
     while (len <= tables.degree) : (len <<= 1) {
@@ -174,10 +211,6 @@ pub fn inverse(tables: *const NttTables, poly: []u64) void {
             }
         }
         offset += half;
-    }
-
-    for (poly, tables.inv_psi_scaled) |*coeff, scale| {
-        coeff.* = mod_arith.multiplyOperand(coeff.*, scale, modulus);
     }
 }
 
@@ -228,6 +261,31 @@ test "NTT multiplication equals naive negacyclic convolution" {
     inverse(&tables, &fa);
 
     try std.testing.expectEqualSlices(u64, &expected, &fa);
+}
+
+test "inverseScaled replaces the N^-1 factor" {
+    const allocator = std.testing.allocator;
+    const modulus: u64 = 65537;
+    const degree = 8;
+    var tables = try NttTables.init(allocator, modulus, degree);
+    defer tables.deinit();
+
+    const original = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var normal = original;
+    forward(&tables, &normal);
+    inverse(&tables, &normal);
+
+    var scaled = original;
+    forward(&tables, &scaled);
+    const scalar: u64 = 5;
+    inverseScaled(&tables, &scaled, scalar);
+
+    for (normal, scaled) |expected, actual| {
+        try std.testing.expectEqual(
+            mod_arith.multiplyMod(expected, scalar, modulus),
+            actual,
+        );
+    }
 }
 
 test "NTT handles degree 2" {

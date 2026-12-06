@@ -19,6 +19,8 @@ const uint = @import("uint.zig");
 const mod_arith = @import("mod_arith.zig");
 const views = @import("views.zig");
 
+const max_dim = limits.max_coeff_mod_count + 4;
+
 pub const RnsBase = struct {
     allocator: std.mem.Allocator,
     moduli: []u64,
@@ -171,63 +173,106 @@ pub const BaseConverter = struct {
     /// converter. `deinit` does not free them.
     ibase: RnsBase,
     obase: RnsBase,
-    /// Row `j` holds `[(q/q_i)]_{p_j}` for all `i`.
+    /// Row `j` holds `[scale_j * (q/q_i)]_{p_j}` for all `i`.
     matrix: []u64,
-    temp_first: []u64,
+    /// `a_i * (q/q_i)^-1 mod q_i`, with optional input scale `a_i`.
+    scaled_inv: []u64,
 
     pub fn init(allocator: std.mem.Allocator, ibase: RnsBase, obase: RnsBase) errors.Error!BaseConverter {
+        return initScaled(allocator, ibase, obase, null, null);
+    }
+
+    /// SEAL's scaled BaseConverter constructor. Scales are per-modulus
+    /// factors; null means all ones.
+    pub fn initScaled(
+        allocator: std.mem.Allocator,
+        ibase: RnsBase,
+        obase: RnsBase,
+        ibase_scale: ?[]const u64,
+        obase_scale: ?[]const u64,
+    ) errors.Error!BaseConverter {
         const in_size = ibase.size();
         const out_size = obase.size();
+        if (ibase_scale) |scale| {
+            if (scale.len != in_size) return error.InvalidArgument;
+        }
+        if (obase_scale) |scale| {
+            if (scale.len != out_size) return error.InvalidArgument;
+        }
 
         const matrix = try allocator.alloc(u64, in_size * out_size);
         errdefer allocator.free(matrix);
         for (0..out_size) |j| {
             const p = obase.at(j);
+            const out_scale = if (obase_scale) |scale| scale[j] % p else 1;
             for (0..in_size) |i| {
-                matrix[j * in_size + i] = moduloLimbs(ibase.puncturedProd(i), p);
+                const base_entry = moduloLimbs(ibase.puncturedProd(i), p);
+                matrix[j * in_size + i] = mod_arith.multiplyMod(base_entry, out_scale, p);
             }
         }
 
-        const temp_first = try allocator.alloc(u64, in_size);
-        errdefer allocator.free(temp_first);
+        const scaled_inv = try allocator.alloc(u64, in_size);
+        errdefer allocator.free(scaled_inv);
+        for (0..in_size) |i| {
+            const q = ibase.at(i);
+            const inv = ibase.invPuncturedProdMod(i);
+            scaled_inv[i] = if (ibase_scale) |scale|
+                mod_arith.multiplyMod(inv, scale[i] % q, q)
+            else
+                inv;
+        }
+
+        if (in_size > max_dim) return error.InvalidArgument;
 
         return .{
             .allocator = allocator,
             .ibase = ibase,
             .obase = obase,
             .matrix = matrix,
-            .temp_first = temp_first,
+            .scaled_inv = scaled_inv,
         };
     }
 
     pub fn deinit(self: *BaseConverter) void {
         self.allocator.free(self.matrix);
-        self.allocator.free(self.temp_first);
+        self.allocator.free(self.scaled_inv);
         self.* = undefined;
+    }
+
+    /// Computes the first conversion row for one coefficient:
+    /// `out[i] = in_i * a_i * (q/q_i)^-1 mod q_i`. RNSTool feeds these values
+    /// into its correction steps.
+    pub fn firstStep(self: *const BaseConverter, input: views.RnsView, c: usize, out: []u64) void {
+        const in_size = self.ibase.size();
+        std.debug.assert(input.base_size == in_size);
+        std.debug.assert(c < input.degree);
+        std.debug.assert(out.len >= in_size);
+        for (0..in_size) |i| {
+            out[i] = mod_arith.multiplyMod(
+                input.data[i * input.degree + c],
+                self.scaled_inv[i],
+                self.ibase.at(i),
+            );
+        }
     }
 
     /// SEAL `fast_convert`: approximate conversion from `input`'s base to
     /// `output`'s base. See the module comment for the exact formula.
-    pub fn fastConvert(self: *BaseConverter, input: views.RnsView, output: views.RnsView) void {
+    pub fn fastConvert(self: *const BaseConverter, input: views.RnsView, output: views.RnsView) void {
         const in_size = self.ibase.size();
         const out_size = self.obase.size();
         std.debug.assert(input.base_size == in_size);
         std.debug.assert(output.base_size == out_size);
         std.debug.assert(input.degree == output.degree);
 
+        var first: [max_dim]u64 = undefined;
         for (0..input.degree) |c| {
-            for (0..in_size) |i| {
-                self.temp_first[i] = mod_arith.multiplyMod(
-                    input.data[i * input.degree + c],
-                    self.ibase.invPuncturedProdMod(i),
-                    self.ibase.at(i),
-                );
-            }
+            self.firstStep(input, c, first[0..in_size]);
             for (0..out_size) |j| {
                 const p = self.obase.at(j);
                 const row = self.matrix[j * in_size ..][0..in_size];
                 var acc: u64 = 0;
-                for (row, self.temp_first) |coefficient, value| {
+                for (row, first[0..in_size]) |coefficient, value| {
                     acc = mod_arith.addMod(acc, mod_arith.multiplyMod(value, coefficient, p), p);
                 }
                 output.data[j * output.degree + c] = acc;
@@ -300,6 +345,40 @@ test "base conversion matches the SEAL fast-convert formula" {
 
     for (0..4) |i| {
         try std.testing.expectEqual(@as(u64, 1), out_data[i]);
+        try std.testing.expectEqual(@as(u64, 0), out_data[4 + i]);
+    }
+}
+
+test "scaled base conversion" {
+    const allocator = std.testing.allocator;
+    var ibase = try RnsBase.init(allocator, &.{ 3, 5 });
+    defer ibase.deinit();
+    var obase = try RnsBase.init(allocator, &.{ 7, 11 });
+    defer obase.deinit();
+    var conv = try BaseConverter.initScaled(
+        allocator,
+        ibase,
+        obase,
+        &.{ 2, 3 },
+        &.{ 5, 6 },
+    );
+    defer conv.deinit();
+
+    var in_data: [2 * 4]u64 = undefined;
+    var out_data: [2 * 4]u64 = undefined;
+    for (0..4) |i| {
+        in_data[i] = 1;
+        in_data[4 + i] = 2;
+    }
+    const in = try views.RnsView.init(&in_data, 4);
+    const out = try views.RnsView.init(&out_data, 4);
+    conv.fastConvert(in, out);
+
+    // t = [1*2*2 mod 3, 2*3*2 mod 5] = [1, 2]
+    // out_0 = 1*5*5 + 2*3*5 = 55 mod 7 = 6
+    // out_1 = 1*5*6 + 2*3*6 = 66 mod 11 = 0
+    for (0..4) |i| {
+        try std.testing.expectEqual(@as(u64, 6), out_data[i]);
         try std.testing.expectEqual(@as(u64, 0), out_data[4 + i]);
     }
 }
