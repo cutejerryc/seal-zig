@@ -371,8 +371,8 @@ git commit -am "feat: enable BGV contexts with plain NTT and Galois tables"
 ### Task 4: RNSTool 的 BGV 模切换与 exact q→t 转换
 
 **Files:**
-- Modify: `src/core/rnstool.zig`, `src/ciphertext.zig`
-- Test: `src/core/rnstool.zig`, `src/ciphertext.zig` + KAT 驱动测试（可放在 `tests/rnstool_kat.zig` 或新块）
+- Modify: `src/core/rnstool.zig`, `src/ciphertext.zig`, `tests/p2_integration.zig`
+- Test: 1–3、5 在 `src/core/rnstool.zig` / `src/ciphertext.zig`；4 在 `tests/p2_integration.zig`（复用 KAT loader）
 
 **Interfaces:**
 ```zig
