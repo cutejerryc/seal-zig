@@ -1,6 +1,6 @@
 # 文档索引
 
-本目录是 `seal-zig` 的设计与开发文档。**当前处于设计阶段**：没有产品代码；实现从设计批准后开始。
+本目录是 `seal-zig` 的设计与开发文档。**当前处于分阶段实现阶段**：P1（BFV 垂直切片）已完成；P2（BGV + BatchEncoder + Galois/旋转）已批准，正在按 subagent-driven 流程执行。
 
 ## 阅读顺序
 
@@ -21,7 +21,8 @@
   - 验证：`zig build test` **106/106**（88 单元 + 18 集成），Debug / ReleaseSafe / ReleaseFast 全部通过；与 C++ SEAL 4.7.3 KAT 字节级对齐（参数、明文、密文、密钥、`sum`/`product`/`product_relin`、noise budget）；BFV 明文运算、NTT 转换与模切换另有差分字节对齐。
   - P1 明确未做（后续阶段）：BGV/CKKS、BatchEncoder、Galois/旋转、bitpack/压缩、C ABI、自举、in-place 变体、`multiply_many`、`mod_switch_to`。
 - P1 实施计划：[2026-12-06 P1 基础层 + BFV 垂直切片](superpowers/plans/2026-12-06-p1-foundation-bfv-vertical-slice.md)。
-- 下一步：P2（BGV 与剩余基础设施，待排期）。
+- P2 实施计划：[2026-12-06 P2 BGV + BatchEncoder + Galois/旋转](superpowers/plans/2026-12-06-p2-bgv-batching-rotation.md)。**状态：已批准，执行中**（分支 `p2-bgv-batching-rotation`）。
+- 下一步：按计划依次完成 Task 2–15（GaloisTool、BGV 上下文/运算、BatchEncoder、Galois 密钥与旋转、示例对齐与验收）。
 
 ## 文档维护规则
 
