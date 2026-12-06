@@ -1100,8 +1100,9 @@ test "header roundtrip" {
     try std.testing.expectEqual(@as(u64, 24), h.size);
 }
 
-test "Modulus accepts internal 61-bit values but rejects >61 bits and 1" {
-    try std.testing.expectError(error.InvalidArgument, Modulus.init(0));
+test "Modulus accepts zero and internal 61-bit values, rejects >61 bits and 1" {
+    const zero = try Modulus.init(0);
+    try std.testing.expect(zero.isZero());
     try std.testing.expectError(error.InvalidArgument, Modulus.init(1));
     try std.testing.expectError(error.InvalidArgument, Modulus.init(@as(u64, 1) << 62));
     // 61-bit 是 SEAL 内部模数上限；用户 coeff modulus 的 60 位限制在 EncryptionParameters 里。
@@ -1144,7 +1145,7 @@ Expected: `serialization`/`modulus`/`params` 未定义。
 - `serialization.Writer`/`Reader`：字段 `buf`、`pos`；写越界/读越界返回 `error.InvalidArgument`；整数小端；`f64` 用 `@bitCast` 到 `u64`。
 - `serialization.Header`：`magic`、`header_size`、`version_major=4`、`version_minor=0`、`compr_mode=.none`、`reserved=0`、`size`。`writeHeader` 写 16 字节；`readHeader` 校验 magic/header_size/compr_mode/size。
 - `writeDynArrayU64`：嵌套头 `size = 16 + 8 + data.len*8` + `u64 size` + 每个 `u64`；`readDynArrayU64` 反向并受 `bound` 限制。
-- `Modulus.init`：0/1 或 >**61** 位返回 `error.InvalidArgument`；`bit_count` 用 `bitLength`。61 位是 SEAL 内部模数上限（RNSTool 的 `m_sk`/`gamma`/`B` 基）；用户 coeff/plain modulus 的 60 位限制在 `EncryptionParameters.set*` 中检查。
+- `Modulus.init`：1 或 >**61** 位返回 `error.InvalidArgument`；**0 是合法的 SEAL “zero settings”**，用于未设置的 plain modulus，`bit_count = 0`。`bit_count` 用 `bitLength`。61 位是 SEAL 内部模数上限（RNSTool 的 `m_sk`/`gamma`/`B` 基）；用户 coeff/plain modulus 的 60 位限制在 `EncryptionParameters.set*` 中检查。
 - `Modulus.save`：`writeHeader(.size=24)` + `u64 value`；`load` 反向。`saveSize = 16 + 8`。
 - `CoeffModulus.create`：按 SEAL `CoeffModulus::Create` 精确移植：
   - 按 bit size 计数；对每个 size 调用 `numth.getPrimes(2*N, size, count)`；
