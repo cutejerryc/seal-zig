@@ -651,7 +651,7 @@ pub fn keySwitchPoly(
 - 与 BFV 分支共用 digit 准备/点乘代码时，把 scheme 差异限制在“target 是否先逆 NTT”和“mod-down 公式”两处。
 
 **测试：**
-1. KAT `p2_bgv_basic.product`、`square`、`relin` 字节一致；`decrypt(relin)` 字节等于 `decrypted_product_plaintext`，slots 等于 `slots[i]^2 mod t`；budget 等于 KAT。
+1. KAT `p2_bgv_basic.product`、`square`、`relin` 字节一致；`decrypt(relin)` 字节等于 `decrypted_product_plaintext`；budget 等于 KAT。slots 平方验证延后到 Task 10（BatchEncoder 尚不存在），Task 10 再用 `decrypted_product_slots`。
 2. 乘法交换律字节一致：`multiply(a,b) == multiply(b,a)`（两个 fresh ct）。
 3. `square(a) == multiply(a,a)` 字节一致。
 4. relinearize：size 3→2，NTT、cf 不变、parms_id 不变；再解密正确。
@@ -757,7 +757,7 @@ for i in 0..row_size:
 
 **测试：**
 1. KAT `p2_batch_bfv.encoded/decoded` 字节与数组一致；signed 同样。
-2. BGV 参数 `N=4096 {50,50}` t=65537：encode/decode roundtrip（含负数、`t/2`、`-t/2`、0）；`decrypt(KAT ciphertext)` 后 decode 等于 KAT `decrypted_slots`。
+2. BGV 参数 `N=4096 {50,50}` t=65537：encode/decode roundtrip（含负数、`t/2`、`-t/2`、0）；`decrypt(KAT ciphertext)` 后 decode 等于 KAT `decrypted_slots`；`decrypt(KAT relin)` 后 decode 等于 `decrypted_product_slots`（承接 Task 8 延后的 slots 平方验证）。
 3. 部分长度向量（如 5 个值）其余槽为 0。
 4. 负向：非 batching 参数、CKKS/none、plain NTT 形态、超长、越界。
 5. `slotCount() == N`。
