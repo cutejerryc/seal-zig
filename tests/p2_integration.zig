@@ -1887,3 +1887,279 @@ test "P2 BatchEncoder negative paths" {
     try std.testing.expectError(error.InvalidArgument, encoder.decodeUnsigned(&out_of_range));
     try std.testing.expectError(error.InvalidArgument, encoder.decodeSigned(&out_of_range));
 }
+
+fn expectKatGaloisKeys(ctx: *const seal.context.SealContext, raw: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const n: u32 = @intCast(ctx.keyContextData().params.poly_modulus_degree);
+    const degree: usize = n;
+    const decomp = ctx.firstContextData().params.coeff_modulus.len;
+
+    var gk = try seal.keys.GaloisKeys.load(allocator, ctx, raw);
+    defer gk.deinit();
+    try std.testing.expectEqual(degree, gk.inner.keys.len);
+    try std.testing.expectEqualSlices(u64, &ctx.keyParmsId(), &gk.inner.parms_id);
+
+    // SEAL writes the exact same nested KSwitchKeys layout; resaving must be
+    // byte-identical to the KAT blob.
+    try std.testing.expectEqual(raw.len, gk.saveSize());
+    const bytes = try allocator.alloc(u8, gk.saveSize());
+    defer allocator.free(bytes);
+    var writer = seal.serialization.Writer.init(bytes);
+    try gk.save(&writer);
+    try std.testing.expectEqualSlices(u8, raw, bytes);
+
+    // Steps {1, 0} generate only the elements 3 and 2N - 1.
+    try std.testing.expect(gk.hasKey(3));
+    try std.testing.expect(gk.hasKey(2 * n - 1));
+    try std.testing.expect(!gk.hasKey(5));
+    try std.testing.expectEqual(decomp, (try gk.key(3)).len);
+    try std.testing.expectEqual(decomp, (try gk.key(2 * n - 1)).len);
+
+    for (gk.inner.keys, 0..) |group, index| {
+        if (index == 1 or index == degree - 1) {
+            try std.testing.expectEqual(decomp, group.len);
+            for (group) |*pk| {
+                try std.testing.expect(pk.ct.is_ntt_form);
+                try std.testing.expectEqual(@as(usize, 2), pk.ct.size);
+                try std.testing.expectEqualSlices(u64, &ctx.keyParmsId(), &pk.ct.parms_id);
+            }
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), group.len);
+        }
+    }
+}
+
+test "P2 BFV Galois KAT matches GaloisKeys serialization" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadGaloisBfv(allocator, @embedFile("kat/p2_galois_bfv.json"));
+    defer raw.deinit();
+    var fx = try bfvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+    try expectKatGaloisKeys(&fx.ctx, raw.galois_keys);
+}
+
+test "P2 BGV basic KAT Galois keys match serialization" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvBasic(allocator, @embedFile("kat/p2_bgv_basic.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+    try expectKatGaloisKeys(&fx.ctx, raw.galois_keys);
+}
+
+fn expectTwoStepGaloisKeys(keygen: *seal.key_generator.KeyGenerator) !void {
+    const allocator = std.testing.allocator;
+    const ctx = keygen.ctx;
+    const degree: usize = ctx.keyContextData().params.poly_modulus_degree;
+    const n: u32 = @intCast(degree);
+    const decomp = ctx.firstContextData().params.coeff_modulus.len;
+
+    var gk = try keygen.createGaloisKeys(&.{ 1, 0 });
+    defer gk.deinit();
+    try std.testing.expectEqual(degree, gk.inner.keys.len);
+    try std.testing.expectEqualSlices(u64, &ctx.keyParmsId(), &gk.inner.parms_id);
+    try std.testing.expect(gk.hasKey(3));
+    try std.testing.expect(gk.hasKey(2 * n - 1));
+    try std.testing.expect(!gk.hasKey(5));
+    try std.testing.expectEqual(decomp, (try gk.key(3)).len);
+    try std.testing.expectEqual(decomp, (try gk.key(2 * n - 1)).len);
+
+    var nonempty: usize = 0;
+    for (gk.inner.keys) |group| {
+        if (group.len != 0) nonempty += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), nonempty);
+
+    // Save/load byte roundtrip.
+    const bytes = try allocator.alloc(u8, gk.saveSize());
+    defer allocator.free(bytes);
+    var writer = seal.serialization.Writer.init(bytes);
+    try gk.save(&writer);
+    var loaded = try seal.keys.GaloisKeys.load(allocator, ctx, bytes);
+    defer loaded.deinit();
+    try std.testing.expectEqualSlices(u64, &gk.inner.parms_id, &loaded.inner.parms_id);
+    try std.testing.expectEqual(degree, loaded.inner.keys.len);
+    try std.testing.expect(loaded.hasKey(3));
+    try std.testing.expect(loaded.hasKey(2 * n - 1));
+    const resaved = try allocator.alloc(u8, loaded.saveSize());
+    defer allocator.free(resaved);
+    var resaved_writer = seal.serialization.Writer.init(resaved);
+    try loaded.save(&resaved_writer);
+    try std.testing.expectEqualSlices(u8, bytes, resaved);
+
+    // Duplicate steps reuse the generated group instead of adding a new one.
+    var duplicate = try keygen.createGaloisKeys(&.{ 1, 0, 1, 0, 1 });
+    defer duplicate.deinit();
+    nonempty = 0;
+    for (duplicate.inner.keys) |group| {
+        if (group.len != 0) nonempty += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), nonempty);
+    try std.testing.expect(duplicate.hasKey(3));
+    try std.testing.expect(duplicate.hasKey(2 * n - 1));
+}
+
+test "P2 generated BFV Galois keys expose and roundtrip steps 1 and 0" {
+    const allocator = std.testing.allocator;
+    var fx = try bfvFixtureModuli(allocator, 2048, &.{ 134111233, 134176769 }, 65537);
+    defer fx.deinit();
+    var keygen = try seal.key_generator.KeyGenerator.init(
+        allocator,
+        &fx.ctx,
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    );
+    defer keygen.deinit();
+    try expectTwoStepGaloisKeys(&keygen);
+}
+
+test "P2 generated BGV Galois keys expose and roundtrip steps 1 and 0" {
+    const allocator = std.testing.allocator;
+    var fx = try bgvFixtureBits(allocator, 4096, &.{ 50, 50 }, 65537);
+    defer fx.deinit();
+    var keygen = try seal.key_generator.KeyGenerator.init(
+        allocator,
+        &fx.ctx,
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    );
+    defer keygen.deinit();
+    try expectTwoStepGaloisKeys(&keygen);
+}
+
+test "P2 createGaloisKeysAll covers every getEltsAll element" {
+    const allocator = std.testing.allocator;
+    var fx = try bfvFixtureModuli(allocator, 2048, &.{ 134111233, 134176769 }, 65537);
+    defer fx.deinit();
+    var keygen = try seal.key_generator.KeyGenerator.init(
+        allocator,
+        &fx.ctx,
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    );
+    defer keygen.deinit();
+
+    const degree: usize = fx.ctx.keyContextData().params.poly_modulus_degree;
+    const decomp = fx.ctx.firstContextData().params.coeff_modulus.len;
+
+    var gk = try keygen.createGaloisKeysAll();
+    defer gk.deinit();
+    try std.testing.expectEqual(degree, gk.inner.keys.len);
+    try std.testing.expectEqualSlices(u64, &fx.ctx.keyParmsId(), &gk.inner.parms_id);
+
+    var tool = try seal.galois.GaloisTool.init(allocator, degree);
+    defer tool.deinit();
+    const elts = try tool.getEltsAll(allocator);
+    defer allocator.free(elts);
+    try std.testing.expectEqual(@as(usize, 21), elts.len);
+    try std.testing.expectEqual(@as(u32, 4095), elts[0]);
+
+    // The first element is 2N - 1 and occupies the last group.
+    try std.testing.expectEqual(@as(u32, 4095), 2 * @as(u32, @intCast(degree)) - 1);
+    try std.testing.expect(gk.hasKey(4095));
+    try std.testing.expect(gk.hasKey(3));
+    try std.testing.expect(gk.hasKey(2731)); // 3^-1 mod 4096
+    try std.testing.expect(gk.inner.keys[degree - 1].len != 0);
+    for (elts) |elt| {
+        try std.testing.expect(gk.hasKey(elt));
+        try std.testing.expectEqual(decomp, (try gk.key(elt)).len);
+    }
+
+    // getEltsAll returns 2*logN - 1 entries, but the last positive and
+    // negative powers coincide: 3^512 = 3^-512 = 2049 (mod 4096). SEAL's
+    // has_key dedup therefore yields 2*logN - 2 distinct groups.
+    var distinct: usize = 0;
+    for (elts, 0..) |elt, i| {
+        var seen = false;
+        for (elts[0..i]) |previous| {
+            if (previous == elt) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) distinct += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 20), distinct);
+    var nonempty: usize = 0;
+    for (gk.inner.keys) |group| {
+        if (group.len != 0) {
+            nonempty += 1;
+            try std.testing.expectEqual(decomp, group.len);
+        }
+    }
+    try std.testing.expectEqual(distinct, nonempty);
+}
+
+test "P2 Galois key negative paths" {
+    const allocator = std.testing.allocator;
+    var fx = try bfvFixtureModuli(allocator, 2048, &.{ 134111233, 134176769 }, 65537);
+    defer fx.deinit();
+    var keygen = try seal.key_generator.KeyGenerator.init(
+        allocator,
+        &fx.ctx,
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    );
+    defer keygen.deinit();
+
+    // Steps must satisfy |step| < N/2.
+    try std.testing.expectError(error.InvalidArgument, keygen.createGaloisKeys(&.{1024}));
+    try std.testing.expectError(error.InvalidArgument, keygen.createGaloisKeys(&.{-1024}));
+    try std.testing.expectError(
+        error.InvalidArgument,
+        keygen.createGaloisKeys(&.{std.math.maxInt(i32)}),
+    );
+    try std.testing.expectError(
+        error.InvalidArgument,
+        keygen.createGaloisKeys(&.{std.math.minInt(i32)}),
+    );
+
+    var gk = try keygen.createGaloisKeys(&.{ 1, 0 });
+    defer gk.deinit();
+    try std.testing.expect(!gk.hasKey(0));
+    try std.testing.expect(!gk.hasKey(2));
+    try std.testing.expect(!gk.hasKey(4096));
+    try std.testing.expect(!gk.hasKey(4097));
+    try std.testing.expect(!gk.hasKey(5));
+    try std.testing.expect(!gk.hasKey(std.math.maxInt(u32)));
+    try std.testing.expectError(error.InvalidArgument, gk.key(0));
+    try std.testing.expectError(error.InvalidArgument, gk.key(5));
+    try std.testing.expectError(error.InvalidArgument, gk.key(4097));
+
+    const bytes = try allocator.alloc(u8, gk.saveSize());
+    defer allocator.free(bytes);
+    var writer = seal.serialization.Writer.init(bytes);
+    try gk.save(&writer);
+
+    const tampered = try allocator.dupe(u8, bytes);
+    defer allocator.free(tampered);
+    // dim1 is at header (16) + parms_id (32).
+    std.mem.writeInt(u64, tampered[16 + 32 ..][0..8], 1, .little);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.keys.GaloisKeys.load(allocator, &fx.ctx, tampered),
+    );
+    std.mem.writeInt(u64, tampered[16 + 32 ..][0..8], 2048, .little);
+
+    std.mem.writeInt(u64, tampered[16..][0..8], 0, .little);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.keys.GaloisKeys.load(allocator, &fx.ctx, tampered),
+    );
+
+    try std.testing.expectError(
+        error.InvalidArgument,
+        seal.keys.GaloisKeys.load(allocator, &fx.ctx, bytes[0 .. bytes.len - 1]),
+    );
+
+    // A single coefficient modulus provides no keyswitching levels.
+    var single_fx = try bgvFixtureBits(allocator, 2048, &.{27}, 65537);
+    defer single_fx.deinit();
+    try std.testing.expectEqualSlices(u64, &single_fx.ctx.firstParmsId(), &single_fx.ctx.keyParmsId());
+    var single_keygen = try seal.key_generator.KeyGenerator.init(
+        allocator,
+        &single_fx.ctx,
+        .{ 9, 9, 9, 9, 9, 9, 9, 9 },
+    );
+    defer single_keygen.deinit();
+    try std.testing.expectError(
+        error.InvalidArgument,
+        single_keygen.createGaloisKeys(&.{1}),
+    );
+}

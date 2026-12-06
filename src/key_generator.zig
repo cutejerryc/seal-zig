@@ -1,6 +1,6 @@
-//! BFV/BGV key generation: ternary secret key in NTT form, public key, and
-//! relinearization keys. These mirror SEAL `KeyGenerator`, but draw all
-//! randomness from a caller-supplied Blake2xb seed stream.
+//! BFV/BGV key generation: ternary secret key in NTT form, public key,
+//! relinearization keys, and Galois keys. These mirror SEAL `KeyGenerator`,
+//! but draw all randomness from a caller-supplied Blake2xb seed stream.
 
 const std = @import("std");
 const errors = @import("errors.zig");
@@ -138,6 +138,110 @@ pub const KeyGenerator = struct {
             },
         };
     }
+
+    /// SEAL `KeyGenerator::create_galois_keys` with rotation steps. Each step
+    /// maps to the odd Galois element `3^step mod 2N`; duplicate steps reuse the
+    /// already generated group.
+    pub fn createGaloisKeys(self: *KeyGenerator, steps: []const i32) errors.Error!keys.GaloisKeys {
+        const key_data = self.ctx.keyContextData();
+        const elts = try self.allocator.alloc(u32, steps.len);
+        defer self.allocator.free(elts);
+        for (steps, 0..) |step, i| {
+            elts[i] = try key_data.galois_tool.getEltFromStep(step);
+        }
+        return self.createGaloisKeysFromElts(elts);
+    }
+
+    /// Generates keys for every Galois element in `2*logN - 1` slots: `2N - 1`
+    /// first, then the positive/negative power pairs returned by `getEltsAll`.
+    pub fn createGaloisKeysAll(self: *KeyGenerator) errors.Error!keys.GaloisKeys {
+        const key_data = self.ctx.keyContextData();
+        const elts = try key_data.galois_tool.getEltsAll(self.allocator);
+        defer self.allocator.free(elts);
+        return self.createGaloisKeysFromElts(elts);
+    }
+
+    fn createGaloisKeysFromElts(
+        self: *KeyGenerator,
+        elts: []const u32,
+    ) errors.Error!keys.GaloisKeys {
+        if (!self.ctx.parametersSet()) return error.InvalidArgument;
+        const key_data = self.ctx.keyContextData();
+        if (key_data.params.scheme != .bfv and key_data.params.scheme != .bgv) {
+            return error.InvalidArgument;
+        }
+        if (std.mem.eql(u64, &self.ctx.firstParmsId(), &self.ctx.keyParmsId())) {
+            return error.InvalidArgument;
+        }
+        const degree = key_data.params.poly_modulus_degree;
+        const key_cms = key_data.params.coeff_modulus.len;
+        const decomp = self.ctx.firstContextData().params.coeff_modulus.len;
+        if (degree == 0 or decomp == 0 or decomp + 1 != key_cms) return error.InvalidArgument;
+
+        var gk = try keys.GaloisKeys.init(self.allocator);
+        errdefer gk.deinit();
+        gk.inner.parms_id = self.ctx.keyParmsId();
+        const groups = try self.allocator.alloc([]keys.PublicKey, degree);
+        for (groups) |*group| group.* = &.{};
+        self.allocator.free(gk.inner.keys);
+        gk.inner.keys = groups;
+
+        const galois_tool = &key_data.galois_tool;
+        const max_elt: u32 = 2 * @as(u32, @intCast(degree));
+        const qk = key_data.params.coeff_modulus[key_cms - 1].value;
+        for (elts) |elt| {
+            if (elt == 0 or (elt & 1) == 0 or elt >= max_elt) return error.InvalidArgument;
+            const index: usize = @intCast(keys.GaloisKeys.getIndex(elt));
+            if (gk.inner.keys[index].len != 0) continue;
+
+            // Rotate the NTT-form secret key in every key-level RNS limb.
+            const rotated_sk = try self.allocator.alloc(u64, degree * key_cms);
+            defer self.allocator.free(rotated_sk);
+            for (0..key_cms) |i| {
+                try galois_tool.applyGaloisNtt(
+                    self.secret_key.data[i * degree ..][0..degree],
+                    elt,
+                    rotated_sk[i * degree ..][0..degree],
+                );
+            }
+
+            const group = try self.allocator.alloc(keys.PublicKey, decomp);
+            var built: usize = 0;
+            errdefer {
+                for (group[0..built]) |*pk| pk.deinit();
+                self.allocator.free(group);
+            }
+            for (0..decomp) |i| {
+                const ct = try rlwe.encryptZeroSymmetric(
+                    self.allocator,
+                    self.ctx,
+                    self.ctx.keyParmsId(),
+                    true,
+                    &self.secret_key,
+                    self.nextSeed(),
+                );
+                var pk = keys.PublicKey{ .allocator = self.allocator, .ct = ct };
+                errdefer pk.deinit();
+
+                // SEAL `generate_one_kswitch_key`: add `(q_last mod q_i)` times
+                // the rotated secret key to the first polynomial's i-th limb.
+                const q = key_data.params.coeff_modulus[i].value;
+                const factor = qk % q;
+                const rotated = rotated_sk[i * degree ..][0..degree];
+                const c0 = pk.ct.poly(0)[i * degree ..][0..degree];
+                for (0..degree) |c| {
+                    const term = mod_arith.multiplyMod(factor, rotated[c], q);
+                    c0[c] = mod_arith.addMod(c0[c], term, q);
+                }
+
+                group[i] = pk;
+                built += 1;
+            }
+            gk.inner.keys[index] = group;
+        }
+
+        return gk;
+    }
 };
 
 fn testContext(allocator: std.mem.Allocator) !context.SealContext {
@@ -203,6 +307,80 @@ test "keygen produces usable BFV keys" {
     try std.testing.expectEqualSlices(u64, &ctx.keyParmsId(), &relin.inner.parms_id);
     try std.testing.expect(relin.inner.keys[0][0].ct.is_ntt_form);
     try std.testing.expectEqual(@as(usize, 2), relin.inner.keys[0][0].ct.size);
+}
+
+test "createGaloisKeys generates requested groups and deduplicates" {
+    const allocator = std.testing.allocator;
+    var ctx = try testContext(allocator);
+    defer ctx.deinit();
+    var keygen = try KeyGenerator.init(allocator, &ctx, .{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    defer keygen.deinit();
+
+    const decomp = ctx.firstContextData().params.coeff_modulus.len;
+    try std.testing.expectEqual(@as(usize, 1), decomp);
+
+    var gk = try keygen.createGaloisKeys(&.{ 1, 0 });
+    defer gk.deinit();
+    try std.testing.expectEqual(@as(usize, 2048), gk.inner.keys.len);
+    try std.testing.expectEqualSlices(u64, &ctx.keyParmsId(), &gk.inner.parms_id);
+    try std.testing.expect(gk.hasKey(3));
+    try std.testing.expect(gk.hasKey(4095));
+    try std.testing.expectEqual(decomp, (try gk.key(3)).len);
+    try std.testing.expectEqual(decomp, (try gk.key(4095)).len);
+    try std.testing.expect((try gk.key(3))[0].ct.is_ntt_form);
+    try std.testing.expectEqual(@as(usize, 2), (try gk.key(3))[0].ct.size);
+
+    var nonempty: usize = 0;
+    for (gk.inner.keys) |group| {
+        if (group.len != 0) nonempty += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), nonempty);
+
+    var duplicate = try keygen.createGaloisKeys(&.{ 1, 0, 1, 0, 1 });
+    defer duplicate.deinit();
+    nonempty = 0;
+    for (duplicate.inner.keys) |group| {
+        if (group.len != 0) nonempty += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), nonempty);
+    try std.testing.expect(duplicate.hasKey(3));
+    try std.testing.expect(duplicate.hasKey(4095));
+}
+
+test "createGaloisKeys rejects invalid steps and single-modulus contexts" {
+    const allocator = std.testing.allocator;
+    var ctx = try testContext(allocator);
+    defer ctx.deinit();
+    var keygen = try KeyGenerator.init(allocator, &ctx, .{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    defer keygen.deinit();
+
+    try std.testing.expectError(error.InvalidArgument, keygen.createGaloisKeys(&.{1024}));
+    try std.testing.expectError(error.InvalidArgument, keygen.createGaloisKeys(&.{-1024}));
+    try std.testing.expectError(
+        error.InvalidArgument,
+        keygen.createGaloisKeys(&.{std.math.maxInt(i32)}),
+    );
+    try std.testing.expectError(
+        error.InvalidArgument,
+        keygen.createGaloisKeys(&.{std.math.minInt(i32)}),
+    );
+
+    // A single coefficient modulus leaves no keyswitching levels.
+    var parms = try @import("params.zig").EncryptionParameters.init(allocator, .bgv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(2048);
+    const mods = try @import("modulus.zig").CoeffModulus.create(allocator, 2048, &.{50});
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(65537);
+    var single = try context.SealContext.init(allocator, &parms, true, .tc128);
+    defer single.deinit();
+    try std.testing.expectEqualSlices(u64, &single.firstParmsId(), &single.keyParmsId());
+
+    var single_keygen = try KeyGenerator.init(allocator, &single, .{ 9, 9, 9, 9, 9, 9, 9, 9 });
+    defer single_keygen.deinit();
+    try std.testing.expectError(error.InvalidArgument, single_keygen.createGaloisKeys(&.{1}));
+    try std.testing.expectError(error.InvalidArgument, single_keygen.createGaloisKeysAll());
 }
 
 test "generated relin keys work with key switching" {

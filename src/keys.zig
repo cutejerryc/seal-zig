@@ -1,5 +1,5 @@
 //! SEAL-compatible key containers: `SecretKey`, `PublicKey`, `KSwitchKeys`,
-//! and `RelinKeys`.
+//! `RelinKeys`, and `GaloisKeys`.
 //!
 //! - `SecretKey` serializes exactly like `Plaintext`: parms_id + coeff_count +
 //!   f64 scale + DynArray<u64>.
@@ -8,6 +8,8 @@
 //! - `KSwitchKeys` stores a two-dimensional array of public keys:
 //!   parms_id + keys_dim1 + per-group (keys_dim2 + PublicKey objects).
 //! - `RelinKeys` is the one-dimensional specialization (`keys_dim1 == 1`).
+//! - `GaloisKeys` has one group per odd Galois element slot
+//!   (`keys_dim1 == N`); empty groups denote ungenerated keys.
 
 const std = @import("std");
 const errors = @import("errors.zig");
@@ -284,6 +286,79 @@ pub const KSwitchKeys = struct {
     }
 };
 
+/// SEAL `GaloisKeys`: a `KSwitchKeys` whose first dimension is the key
+/// context degree. The group at index `(elt - 1) / 2` holds the switching key
+/// for the odd Galois element `elt`; an empty group means it was not generated.
+pub const GaloisKeys = struct {
+    allocator: std.mem.Allocator,
+    inner: KSwitchKeys,
+
+    pub fn init(allocator: std.mem.Allocator) errors.Error!GaloisKeys {
+        return .{
+            .allocator = allocator,
+            .inner = try KSwitchKeys.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *GaloisKeys) void {
+        self.inner.deinit();
+        self.* = undefined;
+    }
+
+    pub fn saveSize(self: *const GaloisKeys) usize {
+        return self.inner.saveSize();
+    }
+
+    pub fn save(self: *const GaloisKeys, writer: *serialization.Writer) errors.Error!void {
+        try self.inner.save(writer);
+    }
+
+    pub fn load(
+        allocator: std.mem.Allocator,
+        ctx: *const context.SealContext,
+        bytes: []const u8,
+    ) errors.Error!GaloisKeys {
+        var reader = serialization.Reader.init(bytes);
+        const result = try loadFromReader(allocator, ctx, &reader);
+        if (reader.remaining() != 0) {
+            var copy = result;
+            copy.deinit();
+            return error.InvalidArgument;
+        }
+        return result;
+    }
+
+    pub fn loadFromReader(
+        allocator: std.mem.Allocator,
+        ctx: *const context.SealContext,
+        reader: *serialization.Reader,
+    ) errors.Error!GaloisKeys {
+        var inner = try KSwitchKeys.loadFromReader(allocator, ctx, reader);
+        errdefer inner.deinit();
+        if (inner.keys.len != ctx.keyContextData().params.poly_modulus_degree) {
+            return error.InvalidArgument;
+        }
+        return .{ .allocator = allocator, .inner = inner };
+    }
+
+    /// SEAL `GaloisKeys::has_key`: only odd elements in `[1, 2N)` index a slot.
+    pub fn hasKey(self: *const GaloisKeys, elt: u32) bool {
+        if (elt == 0 or (elt & 1) == 0) return false;
+        const index: usize = (elt - 1) >> 1;
+        return index < self.inner.keys.len and self.inner.keys[index].len > 0;
+    }
+
+    /// SEAL `GaloisKeys::get_index`, assuming `elt` is a valid odd element.
+    pub fn getIndex(elt: u32) u32 {
+        return (elt - 1) >> 1;
+    }
+
+    pub fn key(self: *const GaloisKeys, elt: u32) errors.Error![]const PublicKey {
+        if (!self.hasKey(elt)) return error.InvalidArgument;
+        return self.inner.keys[@intCast(getIndex(elt))];
+    }
+};
+
 pub const RelinKeys = struct {
     allocator: std.mem.Allocator,
     inner: KSwitchKeys,
@@ -444,6 +519,87 @@ test "SecretKey rejects wrong coefficient count" {
 
     std.mem.writeInt(u64, bytes[48..][0..8], 2048 * 2, .little);
     try std.testing.expectError(error.InvalidArgument, SecretKey.load(allocator, &ctx, bytes));
+}
+
+test "GaloisKeys exposes keys by Galois element" {
+    const allocator = std.testing.allocator;
+    var ctx = try testContext(allocator);
+    defer ctx.deinit();
+
+    var gk = try GaloisKeys.init(allocator);
+    defer gk.deinit();
+    gk.inner.parms_id = ctx.keyParmsId();
+    allocator.free(gk.inner.keys);
+    gk.inner.keys = try allocator.alloc([]PublicKey, 2048);
+    for (gk.inner.keys) |*group| group.* = &.{};
+
+    gk.inner.keys[1] = try allocator.alloc(PublicKey, 1);
+    gk.inner.keys[1][0] = try makePublicKey(&ctx, allocator);
+    gk.inner.keys[2047] = try allocator.alloc(PublicKey, 1);
+    gk.inner.keys[2047][0] = try makePublicKey(&ctx, allocator);
+
+    try std.testing.expect(gk.hasKey(3));
+    try std.testing.expect(gk.hasKey(4095));
+    try std.testing.expect(!gk.hasKey(0));
+    try std.testing.expect(!gk.hasKey(1));
+    try std.testing.expect(!gk.hasKey(2));
+    try std.testing.expect(!gk.hasKey(5));
+    try std.testing.expect(!gk.hasKey(4096));
+    try std.testing.expect(!gk.hasKey(4097));
+    try std.testing.expect(!gk.hasKey(std.math.maxInt(u32)));
+
+    try std.testing.expectEqual(@as(u32, 0), GaloisKeys.getIndex(1));
+    try std.testing.expectEqual(@as(u32, 1), GaloisKeys.getIndex(3));
+    try std.testing.expectEqual(@as(u32, 2047), GaloisKeys.getIndex(4095));
+
+    const elt_3 = try gk.key(3);
+    try std.testing.expectEqual(@as(usize, 1), elt_3.len);
+    try std.testing.expectEqualSlices(u64, gk.inner.keys[1][0].ct.data, elt_3[0].ct.data);
+    try std.testing.expectEqualSlices(u64, gk.inner.keys[2047][0].ct.data, (try gk.key(4095))[0].ct.data);
+
+    try std.testing.expectError(error.InvalidArgument, gk.key(0));
+    try std.testing.expectError(error.InvalidArgument, gk.key(5));
+    try std.testing.expectError(error.InvalidArgument, gk.key(4097));
+}
+
+test "GaloisKeys load requires the key context degree" {
+    const allocator = std.testing.allocator;
+    var ctx = try testContext(allocator);
+    defer ctx.deinit();
+
+    // A one-group KSwitchKeys is valid for relinearization but not Galois keys.
+    var ksk = try KSwitchKeys.init(allocator);
+    defer ksk.deinit();
+    ksk.parms_id = ctx.keyParmsId();
+    allocator.free(ksk.keys);
+    ksk.keys = try allocator.alloc([]PublicKey, 1);
+    ksk.keys[0] = try allocator.alloc(PublicKey, 1);
+    ksk.keys[0][0] = try makePublicKey(&ctx, allocator);
+
+    const short_bytes = try allocator.alloc(u8, ksk.saveSize());
+    defer allocator.free(short_bytes);
+    var short_writer = serialization.Writer.init(short_bytes);
+    try ksk.save(&short_writer);
+    try std.testing.expectError(error.InvalidArgument, GaloisKeys.load(allocator, &ctx, short_bytes));
+
+    // A full-size container of empty groups is accepted.
+    var gk = try GaloisKeys.init(allocator);
+    defer gk.deinit();
+    gk.inner.parms_id = ctx.keyParmsId();
+    allocator.free(gk.inner.keys);
+    gk.inner.keys = try allocator.alloc([]PublicKey, 2048);
+    for (gk.inner.keys) |*group| group.* = &.{};
+
+    const bytes = try allocator.alloc(u8, gk.saveSize());
+    defer allocator.free(bytes);
+    var writer = serialization.Writer.init(bytes);
+    try gk.save(&writer);
+
+    var loaded = try GaloisKeys.load(allocator, &ctx, bytes);
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 2048), loaded.inner.keys.len);
+    for (loaded.inner.keys) |group| try std.testing.expectEqual(@as(usize, 0), group.len);
+    try std.testing.expect(!loaded.hasKey(3));
 }
 
 test "KSwitchKeys rejects oversized dimensions" {
