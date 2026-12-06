@@ -259,3 +259,70 @@ test "BFV decryption matches SEAL KAT plaintext" {
     try std.testing.expectEqual(expected.coeff_count, actual.coeff_count);
     try std.testing.expectEqualSlices(u64, expected.data, actual.data);
 }
+
+test "Encryptor roundtrip matches KAT plaintext" {
+    const allocator = std.testing.allocator;
+    var raw = try kat.load(allocator, @embedFile("kat/bfv_p1.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(raw.plain_modulus);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &ctx, raw.secret_key);
+    defer secret.deinit();
+    var public = try seal.keys.PublicKey.load(allocator, &ctx, raw.public_key);
+    defer public.deinit();
+    var plain = try seal.plaintext.Plaintext.load(allocator, &ctx, raw.plaintext);
+    defer plain.deinit();
+
+    var enc = seal.encryptor.Encryptor.init(allocator, &ctx, .{ 2, 4, 6, 8, 10, 12, 14, 16 });
+    defer enc.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &ctx, &secret);
+
+    enc.setSecretKey(&secret);
+    var sym = try enc.encryptSymmetric(&plain);
+    defer sym.deinit();
+    var sym_plain = try dec.decrypt(&sym);
+    defer sym_plain.deinit();
+    try std.testing.expectEqualSlices(u64, plain.data, sym_plain.data);
+
+    enc.setPublicKey(&public);
+    var asym = try enc.encrypt(&plain);
+    defer asym.deinit();
+    var asym_plain = try dec.decrypt(&asym);
+    defer asym_plain.deinit();
+    try std.testing.expectEqualSlices(u64, plain.data, asym_plain.data);
+}
+
+test "noise budget matches SEAL KAT" {
+    const allocator = std.testing.allocator;
+    var raw = try kat.load(allocator, @embedFile("kat/bfv_p1.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .bfv);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    try parms.setPlainModulus(raw.plain_modulus);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &ctx, raw.secret_key);
+    defer secret.deinit();
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &ctx, raw.ciphertext);
+    defer ct.deinit();
+
+    var dec = seal.decryptor.Decryptor.init(allocator, &ctx, &secret);
+    try std.testing.expectEqual(raw.noise_budget, try dec.invariantNoiseBudget(&ct));
+}

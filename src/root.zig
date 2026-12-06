@@ -15,6 +15,8 @@ pub const plaintext = @import("plaintext.zig");
 pub const ciphertext = @import("ciphertext.zig");
 pub const keys = @import("keys.zig");
 pub const key_generator = @import("key_generator.zig");
+pub const encryptor = @import("encryptor.zig");
+pub const decryptor = @import("decryptor.zig");
 
 pub const core = struct {
     pub const uint = @import("core/uint.zig");
@@ -47,5 +49,7 @@ test {
     _ = @import("ciphertext.zig");
     _ = @import("keys.zig");
     _ = @import("key_generator.zig");
+    _ = @import("encryptor.zig");
+    _ = @import("decryptor.zig");
     @import("std").testing.refAllDecls(@This());
 }

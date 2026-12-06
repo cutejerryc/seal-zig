@@ -295,14 +295,15 @@ pub fn encryptZeroAsymmetric(
     return ct;
 }
 
-/// BFV decryption: `phase = sum c_k * s^k mod q`, then exact
-/// `round(t/q * phase) mod t` via `RnsTool.decryptScaleAndRound`.
-pub fn decryptBfv(
+/// Computes the BFV phase polynomial `sum c_k * s^k mod q` in coefficient
+/// form, one RNS component per modulus. Used by decryption and noise-budget
+/// estimation.
+pub fn computePhaseBfv(
     allocator: std.mem.Allocator,
     ctx: *const context.SealContext,
     ct: *const ciphertext.Ciphertext,
     secret_key: *const keys.SecretKey,
-) errors.Error!plaintext.Plaintext {
+) errors.Error![]u64 {
     const key_data = try validateSecretKey(ctx, secret_key);
     if (!ctx.parametersSet()) return error.InvalidArgument;
     const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
@@ -323,7 +324,7 @@ pub fn decryptBfv(
     const total = try totalWords(1, degree, cms);
 
     const phase = try allocator.alloc(u64, total);
-    defer allocator.free(phase);
+    errdefer allocator.free(phase);
     const acc = try allocator.alloc(u64, total);
     defer allocator.free(acc);
     const power = try allocator.alloc(u64, total);
@@ -371,7 +372,22 @@ pub fn decryptBfv(
             phase_block[c] = mod_arith.addMod(acc_block[c], c0[c], q);
         }
     }
+    return phase;
+}
 
+/// BFV decryption: `phase = sum c_k * s^k mod q`, then exact
+/// `round(t/q * phase) mod t` via `RnsTool.decryptScaleAndRound`.
+pub fn decryptBfv(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    secret_key: *const keys.SecretKey,
+) errors.Error!plaintext.Plaintext {
+    const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
+    const phase = try computePhaseBfv(allocator, ctx, ct, secret_key);
+    defer allocator.free(phase);
+
+    const degree = level.params.poly_modulus_degree;
     var plain = try plaintext.Plaintext.init(allocator);
     errdefer plain.deinit();
     try plain.resize(degree);
