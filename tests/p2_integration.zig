@@ -2163,3 +2163,230 @@ test "P2 Galois key negative paths" {
         single_keygen.createGaloisKeys(&.{1}),
     );
 }
+
+fn expectKatRotation(
+    allocator: std.mem.Allocator,
+    evaluator: *seal.evaluator.Evaluator,
+    dec: *seal.decryptor.Decryptor,
+    encoder: *seal.batchencoder.BatchEncoder,
+    gk: *const seal.keys.GaloisKeys,
+    ct: *const seal.ciphertext.Ciphertext,
+    steps: ?i32,
+    raw_ct: []const u8,
+    raw_slots: []const u64,
+    raw_budget: u32,
+) !void {
+    var rotated = if (steps) |s|
+        try evaluator.rotateRows(ct, s, gk)
+    else
+        try evaluator.rotateColumns(ct, gk);
+    defer rotated.deinit();
+
+    try std.testing.expectEqual(raw_ct.len, rotated.saveSize());
+    const buffer = try allocator.alloc(u8, rotated.saveSize());
+    defer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try rotated.save(&writer);
+    try std.testing.expectEqualSlices(u8, raw_ct, buffer);
+
+    var decrypted = try dec.decrypt(&rotated);
+    defer decrypted.deinit();
+    const slots = try encoder.decodeUnsigned(&decrypted);
+    defer allocator.free(slots);
+    try std.testing.expectEqualSlices(u64, raw_slots, slots);
+    try std.testing.expectEqual(raw_budget, try dec.invariantNoiseBudget(&rotated));
+}
+
+test "P2 BFV Galois KAT matches rotateRows and rotateColumns" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadGaloisBfv(allocator, @embedFile("kat/p2_galois_bfv.json"));
+    defer raw.deinit();
+    var fx = try bfvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &fx.ctx, raw.secret_key);
+    defer secret.deinit();
+    var gk = try seal.keys.GaloisKeys.load(allocator, &fx.ctx, raw.galois_keys);
+    defer gk.deinit();
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ct.deinit();
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    defer evaluator.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, &secret);
+    var encoder = try seal.batchencoder.BatchEncoder.init(allocator, &fx.ctx);
+    defer encoder.deinit();
+
+    try expectKatRotation(
+        allocator,
+        &evaluator,
+        &dec,
+        &encoder,
+        &gk,
+        &ct,
+        1,
+        raw.rotate_rows_1,
+        raw.decrypted_rotate_rows_slots,
+        raw.noise_budget_rotate_rows,
+    );
+    try expectKatRotation(
+        allocator,
+        &evaluator,
+        &dec,
+        &encoder,
+        &gk,
+        &ct,
+        null,
+        raw.rotate_columns,
+        raw.decrypted_rotate_columns_slots,
+        raw.noise_budget_rotate_columns,
+    );
+
+    // applyGalois with the step-1 element must equal rotateRows(1) exactly.
+    var via_elt = try evaluator.applyGalois(&ct, 3, &gk);
+    defer via_elt.deinit();
+    var rows = try evaluator.rotateRows(&ct, 1, &gk);
+    defer rows.deinit();
+    try std.testing.expectEqualSlices(u64, rows.data, via_elt.data);
+    try std.testing.expectEqual(rows.correction_factor, via_elt.correction_factor);
+}
+
+test "P2 BGV basic KAT matches rotateRows and rotateColumns" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvBasic(allocator, @embedFile("kat/p2_bgv_basic.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &fx.ctx, raw.secret_key);
+    defer secret.deinit();
+    var gk = try seal.keys.GaloisKeys.load(allocator, &fx.ctx, raw.galois_keys);
+    defer gk.deinit();
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ct.deinit();
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    defer evaluator.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, &secret);
+    var encoder = try seal.batchencoder.BatchEncoder.init(allocator, &fx.ctx);
+    defer encoder.deinit();
+
+    try expectKatRotation(
+        allocator,
+        &evaluator,
+        &dec,
+        &encoder,
+        &gk,
+        &ct,
+        1,
+        raw.rotate_rows_1,
+        raw.decrypted_rotate_rows_slots,
+        raw.noise_budget_rotate_rows,
+    );
+    try expectKatRotation(
+        allocator,
+        &evaluator,
+        &dec,
+        &encoder,
+        &gk,
+        &ct,
+        null,
+        raw.rotate_columns,
+        raw.decrypted_rotate_columns_slots,
+        raw.noise_budget_rotate_columns,
+    );
+
+    var via_elt = try evaluator.applyGalois(&ct, 3, &gk);
+    defer via_elt.deinit();
+    var rows = try evaluator.rotateRows(&ct, 1, &gk);
+    defer rows.deinit();
+    try std.testing.expectEqualSlices(u64, rows.data, via_elt.data);
+    try std.testing.expectEqual(rows.correction_factor, via_elt.correction_factor);
+}
+
+test "P2 BFV rotation composes NAF steps on generated keys" {
+    const allocator = std.testing.allocator;
+    const mods = try seal.modulus.CoeffModulus.create(allocator, 4096, &.{ 50, 50 });
+    defer allocator.free(mods);
+    const moduli = try allocator.alloc(u64, mods.len);
+    defer allocator.free(moduli);
+    for (mods, 0..) |m, i| moduli[i] = m.value;
+    var fx = try bfvFixtureModuli(allocator, 4096, moduli, 65537);
+    defer fx.deinit();
+
+    var keygen = try seal.key_generator.KeyGenerator.init(
+        allocator,
+        &fx.ctx,
+        .{ 9, 7, 5, 3, 1, 2, 4, 6 },
+    );
+    defer keygen.deinit();
+    var gk = try keygen.createGaloisKeys(&.{ 1, 4, -1, -4, 0 });
+    defer gk.deinit();
+    try std.testing.expect(gk.hasKey(3));
+    try std.testing.expect(gk.hasKey(2 * 4096 - 1));
+    try std.testing.expect(gk.hasKey(81));
+    try std.testing.expect(gk.hasKey(try (fx.ctx.keyContextData().galois_tool).getEltFromStep(-4)));
+
+    var encoder = try seal.batchencoder.BatchEncoder.init(allocator, &fx.ctx);
+    defer encoder.deinit();
+    const width = encoder.slotCount() / 2;
+
+    // Values 0..7 fill the head of row 0; every other slot encodes as zero.
+    const values = try allocator.alloc(u64, width);
+    defer allocator.free(values);
+    for (values, 0..) |*value, i| value.* = if (i < 8) i else 0;
+    var plain = try encoder.encodeUnsigned(values);
+    defer plain.deinit();
+    var encryptor = seal.encryptor.Encryptor.init(allocator, &fx.ctx, .{ 2, 4, 6, 8, 10, 12, 14, 16 });
+    defer encryptor.deinit();
+    encryptor.setSecretKey(keygen.secretKey());
+    var ct = try encryptor.encryptSymmetric(&plain);
+    defer ct.deinit();
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    defer evaluator.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, keygen.secretKey());
+
+    // rotateRows(3): no key covers elt 27, so the NAF terms -1 and 4 compose.
+    var rotated = try evaluator.rotateRows(&ct, 3, &gk);
+    defer rotated.deinit();
+    var decrypted = try dec.decrypt(&rotated);
+    defer decrypted.deinit();
+    const slots = try encoder.decodeUnsigned(&decrypted);
+    defer allocator.free(slots);
+    for (0..8) |i| {
+        try std.testing.expectEqual(values[(i + 3) % width], slots[i]);
+    }
+    // Slots past the rotated head stay zero; the wrap carries values 0..3.
+    for (slots[8 .. width - 3]) |slot| try std.testing.expectEqual(@as(u64, 0), slot);
+    try std.testing.expectEqual(values[0], slots[width - 3]);
+    try std.testing.expectEqual(values[1], slots[width - 2]);
+    try std.testing.expectEqual(values[2], slots[width - 1]);
+    try std.testing.expect((try dec.invariantNoiseBudget(&rotated)) > 0);
+
+    // rotateRows(-4) rotates right through its dedicated key.
+    var right = try evaluator.rotateRows(&ct, -4, &gk);
+    defer right.deinit();
+    var right_decrypted = try dec.decrypt(&right);
+    defer right_decrypted.deinit();
+    const right_slots = try encoder.decodeUnsigned(&right_decrypted);
+    defer allocator.free(right_slots);
+    for (0..8) |i| {
+        const column: usize = @intCast(@mod(@as(i64, @intCast(i)) - 4, @as(i64, @intCast(width))));
+        try std.testing.expectEqual(values[column], right_slots[i]);
+    }
+
+    // rotateRows(0) is a byte-identical clone.
+    var idle = try evaluator.rotateRows(&ct, 0, &gk);
+    defer idle.deinit();
+    try std.testing.expectEqual(ct.saveSize(), idle.saveSize());
+    const ct_bytes = try allocator.alloc(u8, ct.saveSize());
+    defer allocator.free(ct_bytes);
+    var ct_writer = seal.serialization.Writer.init(ct_bytes);
+    try ct.save(&ct_writer);
+    const idle_bytes = try allocator.alloc(u8, idle.saveSize());
+    defer allocator.free(idle_bytes);
+    var idle_writer = seal.serialization.Writer.init(idle_bytes);
+    try idle.save(&idle_writer);
+    try std.testing.expectEqualSlices(u8, ct_bytes, idle_bytes);
+}
