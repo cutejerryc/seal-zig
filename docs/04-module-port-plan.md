@@ -78,8 +78,10 @@ hash/random ──────────────────────�
 | M11 明文与密文 | **已完成**（BFV 范围） | `Plaintext`、`Ciphertext`、`none` 序列化；bitpack/压缩未做 |
 | M12 密钥与密钥生成 | **已完成**（BFV 范围） | `SecretKey`/`PublicKey`/`RelinKeys`/`KSwitchKeys`、seed 驱动 `KeyGenerator`；Galois keys 未做 |
 | M13 加密与解密 | **已完成**（BFV 范围） | 对称/公钥加密、BFV 解密、`invariantNoiseBudget` |
-| M14 Evaluator（BFV 基础） | **已完成**（P1 子集） | `add`/`sub`/`negate`/`addMany`、`addPlain`/`subPlain`/`multiplyPlain`、`multiply`/`square`/`relinearize`、`modSwitchToNext`、`transformToNtt`/`transformFromNtt`；未做 `multiplyMany`、`modSwitchTo`、in-place、透明密文 |
-| M15–M18 | 未开始 | BatchEncoder/Galois、BGV、CKKS、全量序列化 |
+| M14 Evaluator | **已完成**（P1 BFV 子集；P2 起按 scheme 分派 BFV/BGV，CKKS/none 拒绝） | `add`/`sub`/`negate`/`addMany`、`addPlain`/`subPlain`/`multiplyPlain`、`multiply`/`square`/`relinearize`、`modSwitchToNext`、`transformToNtt`/`transformFromNtt`、`applyGalois`/`rotateRows`/`rotateColumns`；未做 `multiplyMany`、`modSwitchTo`、in-place、透明密文、hoisted Galois |
+| M15 BatchEncoder/Galois | **已完成**（P2，2026-12-10） | `BatchEncoder`（`encodeUnsigned`/`encodeSigned`/`decodeUnsigned`/`decodeSigned`，BFV/BGV）、`GaloisTool`（无状态）、`GaloisKeys` 生成/序列化、`applyGalois`、`rotateRows`（NAF 组合）、`rotateColumns` |
+| M16 BGV | **已完成**（P2，2026-12-10） | BGV 上下文/加解密/噪声预算、cf 平衡加减法、明文运算、乘法/平方/重线性化、`modSwitchToNext` 与 cf 传播、valcheck BGV 规则 |
+| M17–M18 | 未开始 | CKKS、全量序列化 |
 | M19 `valcheck` | **已完成**（P1 子集） | 密文 metadata/buffer/data；明文/密钥校验器未移植 |
 | M20 C ABI/示例/基准 | 未开始 | — |
 
@@ -462,7 +464,11 @@ hash/random ──────────────────────�
 
 ---
 
-### M15：BatchEncoder、Galois 与旋转
+### M15：BatchEncoder、Galois 与旋转（已完成，P2）
+
+**与 SEAL 的差异**：`GaloisTool` 无状态化（置换表按需生成、不缓存）；编码 API 命名为 `encodeUnsigned`/`encodeSigned`（SEAL 重载 `encode`）；key switch 仅支持首层；hoisted Galois 与 `rotate_vector` 未做（P3/P4）。
+
+### M15：BatchEncoder、Galois 与旋转（原计划）
 
 **对应 SEAL**：`batchencoder.h/.cpp`、`evaluator.cpp` 的 `apply_galois`/`rotate_*`、`util/galois.*`、`keygenerator` 的 Galois keys。
 
@@ -486,7 +492,11 @@ hash/random ──────────────────────�
 
 ---
 
-### M16：BGV
+### M16：BGV（已完成，P2）
+
+**与 SEAL 的差异**：BGV 业务入口严格校验 NTT 形态（非 NTT 一律拒绝）；`decryptModt` 返回中心化代表；不同 cf 的加法按 4.7.3 修复用 `-k` 平衡；key switch 仅首层。
+
+### M16：BGV（原计划）
 
 **对应 SEAL**：`evaluator.cpp` 的 BGV 路径、`encryptionparams`/`context` 的 BGV 分支、`util/scalingvariant`。
 

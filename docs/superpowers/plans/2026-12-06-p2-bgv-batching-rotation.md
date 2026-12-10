@@ -172,7 +172,7 @@ decrypted_rotate_rows_slots[], decrypted_rotate_columns_slots[]
 noise_budget_rotate_rows, noise_budget_rotate_columns
 ```
 
-- [ ] **Step 1: 写 `p2_oracle.cpp` 的公共工具**
+- [x] **Step 1: 写 `p2_oracle.cpp` 的公共工具**
 
 复用 `tests/oracle/oracle.cpp` 的 seed、`save_to_hex`、`parms_id_to_hex`、JSON 输出风格。所有场景使用：
 ```cpp
@@ -184,7 +184,7 @@ SEALContext ctx(parms, true, sec_level_type::tc128);
 ```
 每个场景末尾做 C++ 自检（解密后 slot/系数相等、budget 非负、序列化可 `load` 回来），失败直接 `throw`。
 
-- [ ] **Step 2: 实现 `write_bgv_basic`**
+- [x] **Step 2: 实现 `write_bgv_basic`**
 
 BGV `N=4096`、`CoeffModulus::Create(4096, {50,50})`、明文模数**显式设为 65537**（SEAL 4.7.3 的 `PlainModulus::Batching(4096,17)` 返回 114689；65537 仍满足 `65537 ≡ 1 mod 8192`，batching 可用）。步骤：
 1. `KeyGenerator kg(ctx); auto sk = kg.secret_key();` 生成 pk、relin keys、`kg.create_galois_keys(vector<int>{1, 0}, gk)`。
@@ -195,7 +195,7 @@ BGV `N=4096`、`CoeffModulus::Create(4096, {50,50})`、明文模数**显式设�
 6. `ev.rotate_rows(ct, 1, gk, rotate_rows_1)`；`ev.rotate_columns(ct, gk, rotate_columns)`；记录解密 slots 和 budget。
 7. 自检：`decrypt(ct)` 的 slots 等于 `slots`；`decrypt(relin)` 的 slots 等于 `slots[i]^2 mod t`；rotation slots 等于手算轮转。
 
-- [ ] **Step 3: 实现 `write_bgv_modswitch`**
+- [x] **Step 3: 实现 `write_bgv_modswitch`**
 
 BGV `N=4096`、bits `{60,30,19}`、`t=65537`。生成 sk；构造 plaintext 系数 `p[i] = (7*i + 3) % 65537`（长度 N）；`encrypt_symmetric(plain, ct)` 得到 first level（cms=2，NTT，cf=1）。
 1. `ev.mod_switch_to_next(ct, switched)`；记录字节、解密明文、budget、`switched.correction_factor()`。
@@ -203,13 +203,13 @@ BGV `N=4096`、bits `{60,30,19}`、`t=65537`。生成 sk；构造 plaintext 系�
 3. `ev.add(switched, product, sum_balanced)`；记录字节、解密明文、budget、cf。
 4. 自检：`switched.correction_factor() == inv(q_last mod t)`；断言 `switched.correction_factor() != 1` 且 `product.correction_factor() != switched.correction_factor()`（否则 cf 平衡未被触发，需调整 bits/t）；`sum_balanced.correction_factor()` 与两者关系一致；两两解密系数等于预期。
 
-- [ ] **Step 4: 实现 `write_batch_bfv` 与 `write_galois_bfv`**
+- [x] **Step 4: 实现 `write_batch_bfv` 与 `write_galois_bfv`**
 
 `p2_batch_bfv`：BFV `N=2048`、`{27,27}`、`t=65537`；`slots[i]=i%17`；无符号 encode/decode；`signed_values` 长度 N，包含 `0, 1, -1, 32768, -32768, 12345, -12345` 以及 `(i%2? -1:1)*(i%1000)`；encode/decode signed。无需密钥。
 
 `p2_galois_bfv`：BFV `N=2048`、`{27,27}`、`t=65537`；`slots[i]=i%17`；`gk` 只包含 steps `{1, 0}`；`encrypt_symmetric(plain, ct)`；`rotate_rows(ct, 1, gk)`、`rotate_columns(ct, gk)`；记录字节、decoded slots、budget。
 
-- [ ] **Step 5: 修改 CMake/README 并生成 KAT**
+- [x] **Step 5: 修改 CMake/README 并生成 KAT**
 
 `tests/oracle/CMakeLists.txt` 增加（与现有 target 相同的 include/link/bcrypt 规则）：
 ```cmake
@@ -229,7 +229,7 @@ cmake --build tests/oracle/build
 ```
 生成四个文件到 `tests/kat/`。检查 JSON 可被 `python -m json.tool` 解析，且每个 blob 长度为偶数。
 
-- [ ] **Step 6: 写 `p2_loader.zig` 与解析测试**
+- [x] **Step 6: 写 `p2_loader.zig` 与解析测试**
 
 按 `tests/kat/loader.zig` 的模式实现四个 struct 和 `loadX(allocator, bytes)`。要求：
 - `hexBytesField` 严格检查偶数长度、非法字符返回 `error.InvalidArgument`。
@@ -243,7 +243,7 @@ cmake --build tests/oracle/build
   }
   ```
 
-- [ ] **Step 7: 运行测试并提交**
+- [x] **Step 7: 运行测试并提交**
 
 Run: `zig build test`
 Expected: P1 106 个测试 + 新 loader 测试全部通过。
@@ -296,7 +296,7 @@ pub const GaloisTool = struct {
   - tc192 N=4096 → `{0x1ffc001, 0x1fce001, 0x1fc0001}`；
   - tc256 N=4096 → `{0x3ffffffff040001}`（单个模数）。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 测试至少：
 ```zig
@@ -312,15 +312,15 @@ test "Galois step and elt mapping" {
 ```
 再加 `applyGalois` 与 `applyGaloisNtt` 的互证：`applyGaloisNtt(operand) == NTT(applyGalois(operand))`（在模 65537、N=1024 下）。
 
-- [ ] **Step 2: 实现 `common.reverseBits`/`naf`，再实现 `GaloisTool`**
+- [x] **Step 2: 实现 `common.reverseBits`/`naf`，再实现 `GaloisTool`**
 
 `reverseBits` 按位循环；`naf` 用 SEAL `util/numth.h:22` 的算法，注意 `i32` 最小值先转 `u32` 再取负。
 
-- [ ] **Step 3: 实现 `bfvDefault` 并测试**
+- [x] **Step 3: 实现 `bfvDefault` 并测试**
 
 测试直接比对表中的 u64；不要用 `CoeffModulus.create` 动态生成（顺序/取值可能不同）。
 
-- [ ] **Step 4: 运行测试并提交**
+- [x] **Step 4: 运行测试并提交**
 
 Run: `zig build test`
 Expected: 新测试通过；P1 全绿。
@@ -357,10 +357,10 @@ galois_tool: galois.GaloisTool,
 5. 非 BFV/BGV scheme 仍 `parameters_set=false`。
 6. `using_fast_plain_lift`：全 q>t 为 true；构造 BGV `N=2048, q={12289, 40961}, t=65537`（两个 q 都小于 t，但 Q>t 且互素）验证 false。
 
-- [ ] **Step 1: 写失败测试**（上述 1–3）
-- [ ] **Step 2: 修改 `build`/`deinit`，跑测试**
-- [ ] **Step 3: 补 fast-lift/parms_id 测试**（4 加到 `tests/p2_integration.zig`，用 KAT loader）
-- [ ] **Step 4: 提交**
+- [x] **Step 1: 写失败测试**（上述 1–3）
+- [x] **Step 2: 修改 `build`/`deinit`，跑测试**
+- [x] **Step 3: 补 fast-lift/parms_id 测试**（4 加到 `tests/p2_integration.zig`，用 KAT loader）
+- [x] **Step 4: 提交**
 
 ```bash
 git commit -am "feat: enable BGV contexts with plain NTT and Galois tables"
@@ -426,10 +426,10 @@ for each coefficient c:
 4. `modTAndDivideQLastNtt` 与 KAT：加载 `p2_bgv_modswitch.json` 的 `ciphertext`（first level，cms=2，NTT）和 `switched`；构造 **first level** 的 `RnsTool`（只用 `{q0,q1}` 两个模数，t=65537）；逐 poly 调用，比较结果与 `switched` 的每个 limb（`Ciphertext.load` + `polyConst`）。
 5. 负向：input.base_size != cms、output.base_size != cms-1、ntt_tables.len != cms → `InvalidArgument`。
 
-- [ ] **Step 1: 写 cf load 失败测试并修改 `ciphertext.zig`**
-- [ ] **Step 2: 写 exact conversion 失败测试，实现预计算与 `decryptModt`**
-- [ ] **Step 3: 实现 `modTAndDivideQLastNtt`，接 KAT**
-- [ ] **Step 4: 跑全量测试并提交**
+- [x] **Step 1: 写 cf load 失败测试并修改 `ciphertext.zig`**
+- [x] **Step 2: 写 exact conversion 失败测试，实现预计算与 `decryptModt`**
+- [x] **Step 3: 实现 `modTAndDivideQLastNtt`，接 KAT**
+- [x] **Step 4: 跑全量测试并提交**
 
 ```bash
 git commit -am "feat: add BGV modulus switching and exact q-to-t conversion"
@@ -489,10 +489,10 @@ git commit -am "feat: add BGV modulus switching and exact q-to-t conversion"
 7. `computePhaseBgv` 手算小例子：ct 只有 c0=NTT(plain) 且 cf=1，phase 逆变换后应等于 lift(plain) 的系数（模 q）。
 8. **噪声 t 缩放**：用 Zig 生成 fresh BGV ct，`computePhaseBgv` 逆 NTT 后调用 `decryptModt`，输出应等于明文（验证 `t*e` 项被模 t 消掉）；若实现漏乘 t，此测试和 KAT 解密都会失败。
 
-- [ ] **Step 1: 写 BGV roundtrip/KAT 解密测试（失败）**
-- [ ] **Step 2: 实现 `liftPlaintext`、encryptor/decryptor/rlwe 分支，跑测试**
-- [ ] **Step 3: 实现噪声预算分支并接 KAT**
-- [ ] **Step 4: 跑 Task 4 cf load 回归并提交**
+- [x] **Step 1: 写 BGV roundtrip/KAT 解密测试（失败）**
+- [x] **Step 2: 实现 `liftPlaintext`、encryptor/decryptor/rlwe 分支，跑测试**
+- [x] **Step 3: 实现噪声预算分支并接 KAT**
+- [x] **Step 4: 跑 Task 4 cf load 回归并提交**
 
 ```bash
 git commit -am "feat: add BGV encryption, decryption and noise budget"
@@ -543,11 +543,11 @@ pub fn multiplyPolyScalarBalanced(allocator, level, poly: []const u64, e: u64) e
 7. `addMany([a,b,c])` 字节等于 `add(add(a,b),c)`。
 8. 负向：parms 不同、NTT 形态不同、非 NTT BGV → `InvalidArgument`；复合 t 且 cf1 不可逆 → `InvalidArgument`。
 
-- [ ] **Step 1: 写 balance 纯函数测试（失败）**
-- [ ] **Step 2: 实现 balance/scalar 平衡，跑测试**
-- [ ] **Step 3: 写 add/sub/negate/addMany 测试（失败）**
-- [ ] **Step 4: 实现并接 KAT/Evaluator 分派**
-- [ ] **Step 5: 提交**
+- [x] **Step 1: 写 balance 纯函数测试（失败）**
+- [x] **Step 2: 实现 balance/scalar 平衡，跑测试**
+- [x] **Step 3: 写 add/sub/negate/addMany 测试（失败）**
+- [x] **Step 4: 实现并接 KAT/Evaluator 分派**
+- [x] **Step 5: 提交**
 
 ```bash
 git commit -am "feat: add BGV homomorphic addition with correction balancing"
@@ -589,10 +589,10 @@ pub fn multiplyPlain(allocator, ctx, ct, plain) errors.Error!Ciphertext;
 5. NTT 明文 multiplyPlain：把同一个 coefficient plain 做 signed lift + 每 limb NTT，设 `parms_id=ct.parms_id`、`coeff_count=N*cms`；`multiplyPlain(ct, plain_ntt)` 的字节应等于 `multiplyPlain(ct, plain_coeff)`，解密结果一致。
 6. 负向：`addPlain/subPlain` 传 NTT plain → `InvalidArgument`；`multiplyPlain` 传 NTT plain 但 `parms_id` 不匹配或 `coeff_count != N*cms` → `InvalidArgument`；非 NTT plain 的 `coeff_count>N`、ct 非 NTT、BFV 路径回归。
 
-- [ ] **Step 1: 写失败测试（KAT + 负系数）**
-- [ ] **Step 2: 实现 lift/scaling 与三个 API**
-- [ ] **Step 3: 接 Evaluator 分派，跑全量**
-- [ ] **Step 4: 提交**
+- [x] **Step 1: 写失败测试（KAT + 负系数）**
+- [x] **Step 2: 实现 lift/scaling 与三个 API**
+- [x] **Step 3: 接 Evaluator 分派，跑全量**
+- [x] **Step 4: 提交**
 
 ```bash
 git commit -am "feat: add BGV plaintext arithmetic"
@@ -659,11 +659,11 @@ pub fn keySwitchPoly(
 6. BFV keySwitch/relinearize P1 测试全绿（回归）。
 7. 多 limb 小例子：`N=2048`、`q={50,50,50}`、`t=65537`、`sec_level=.none`（first level cms=2、key cms=3）；fresh BGV 加密 → `multiply` 解密等于 negacyclic 平方 → `relinearize` size 3→2、解密相等且 budget > 0。覆盖多 limb key switch；KAT 仍覆盖 cms=1 的字节精确路径（该参数不安全，仅测试用）。
 
-- [ ] **Step 1: 写 multiply/square KAT 测试（失败）**
-- [ ] **Step 2: 实现 BGV 乘法/平方，跑测试**
-- [ ] **Step 3: 写 relin/KAT 测试（失败）**
-- [ ] **Step 4: 实现 `keySwitchPoly` 的 BGV 分支与 relinearize**
-- [ ] **Step 5: 跑 BFV 回归并提交**
+- [x] **Step 1: 写 multiply/square KAT 测试（失败）**
+- [x] **Step 2: 实现 BGV 乘法/平方，跑测试**
+- [x] **Step 3: 写 relin/KAT 测试（失败）**
+- [x] **Step 4: 实现 `keySwitchPoly` 的 BGV 分支与 relinearize**
+- [x] **Step 5: 跑 BFV 回归并提交**
 
 ```bash
 git commit -am "feat: add BGV multiplication, relinearization and key switching"
@@ -698,10 +698,10 @@ pub fn modSwitchToNext(allocator, ctx, ct) errors.Error!Ciphertext;
 5. `save/load` 模切换后的 ct（cf≠1）字节 roundtrip。
 6. 负向：非 NTT BGV、BFV NTT、last level → `InvalidArgument`。
 
-- [ ] **Step 1: 写 KAT mod switch 测试（失败）**
-- [ ] **Step 2: 实现 modSwitchToNext + Evaluator 分派**
-- [ ] **Step 3: 接 cf 平衡 KAT，跑测试**
-- [ ] **Step 4: 提交**
+- [x] **Step 1: 写 KAT mod switch 测试（失败）**
+- [x] **Step 2: 实现 modSwitchToNext + Evaluator 分派**
+- [x] **Step 3: 接 cf 平衡 KAT，跑测试**
+- [x] **Step 4: 提交**
 
 ```bash
 git commit -am "feat: add BGV modulus switching and correction factor propagation"
@@ -762,11 +762,11 @@ for i in 0..row_size:
 4. 负向：非 batching 参数、CKKS/none、plain NTT 形态、超长、越界。
 5. `slotCount() == N`。
 
-- [ ] **Step 1: 写 roundtrip 测试（失败）**
-- [ ] **Step 2: 实现 init/roots/index_map/unsigned**
-- [ ] **Step 3: 实现 signed 与 KAT**
-- [ ] **Step 4: 接 BGV KAT decode，跑测试**
-- [ ] **Step 5: 提交**
+- [x] **Step 1: 写 roundtrip 测试（失败）**
+- [x] **Step 2: 实现 init/roots/index_map/unsigned**
+- [x] **Step 3: 实现 signed 与 KAT**
+- [x] **Step 4: 接 BGV KAT decode，跑测试**
+- [x] **Step 5: 提交**
 
 ```bash
 git commit -am "feat: add BatchEncoder for BFV and BGV"
@@ -822,11 +822,11 @@ pub fn createGaloisKeysAll(self: *KeyGenerator) errors.Error!keys.GaloisKeys;
 5. 负向：非法 step（`|step| >= N/2`）、`applyGalois` 的偶数/越界 elt、单模数 context（无 keyswitching）、重复 step 去重、`key(不存在)` → `InvalidArgument`。
 6. `KSwitchKeys` P1 测试回归。
 
-- [ ] **Step 1: 写 GaloisKeys 布局/序列化测试（失败）**
-- [ ] **Step 2: 实现 GaloisKeys 包装，接 KAT**
-- [ ] **Step 3: 写 keygen 测试（失败）**
-- [ ] **Step 4: 实现 createGaloisKeys/All**
-- [ ] **Step 5: 跑全量并提交**
+- [x] **Step 1: 写 GaloisKeys 布局/序列化测试（失败）**
+- [x] **Step 2: 实现 GaloisKeys 包装，接 KAT**
+- [x] **Step 3: 写 keygen 测试（失败）**
+- [x] **Step 4: 实现 createGaloisKeys/All**
+- [x] **Step 5: 跑全量并提交**
 
 ```bash
 git commit -am "feat: add Galois keys generation and serialization"
@@ -874,11 +874,11 @@ pub fn rotateColumns(self: *Evaluator, ct: *const Ciphertext, gk: *const keys.Ga
 6. 负向：非 batching、key 缺失、偶数 elt、elt 越界、gk parms 错误、ct size≠2、BFV NTT/BGV 非 NTT、`rotateRows(N/2)` → `InvalidArgument`。
 7. `rotateRows(0)` 返回 clone，字节一致。
 
-- [ ] **Step 1: 写 applyGalois KAT 测试（失败）**
-- [ ] **Step 2: 实现 applyGalois 与 `keySwitchPoly` 调用**
-- [ ] **Step 3: 写 rotation/NAF 测试（失败）**
-- [ ] **Step 4: 实现 rotateRows/rotateColumns/NAF**
-- [ ] **Step 5: 跑全量并提交**
+- [x] **Step 1: 写 applyGalois KAT 测试（失败）**
+- [x] **Step 2: 实现 applyGalois 与 `keySwitchPoly` 调用**
+- [x] **Step 3: 写 rotation/NAF 测试（失败）**
+- [x] **Step 4: 实现 rotateRows/rotateColumns/NAF**
+- [x] **Step 5: 跑全量并提交**
 
 ```bash
 git commit -am "feat: add Galois application and slot rotations"
@@ -922,11 +922,11 @@ git commit -am "feat: add Galois application and slot rotations"
 2. valcheck：BGV cf=1 通过；cf=2 且 t 素数通过；cf=0、cf>=t、合数 t 下非互素拒绝；BFV cf=2 拒绝；scale=2 拒绝。
 3. Evaluator BFV P1 全量回归（106 个测试仍绿）。
 
-- [ ] **Step 1: 写 valcheck BGV 测试（失败）**
-- [ ] **Step 2: 修改 valcheck，跑测试**
-- [ ] **Step 3: 重构 Evaluator 分派，跑 P1+P2 测试**
-- [ ] **Step 4: 写负向矩阵并修正错误路径**
-- [ ] **Step 5: 提交**
+- [x] **Step 1: 写 valcheck BGV 测试（失败）**
+- [x] **Step 2: 修改 valcheck，跑测试**
+- [x] **Step 3: 重构 Evaluator 分派，跑 P1+P2 测试**
+- [x] **Step 4: 写负向矩阵并修正错误路径**
+- [x] **Step 5: 提交**
 
 ```bash
 git commit -am "refactor: dispatch evaluator by scheme and validate BGV ciphertexts"
@@ -957,10 +957,10 @@ git commit -am "refactor: dispatch evaluator by scheme and validate BGV cipherte
 - 这些测试可能较慢（N=8192 全 key），放在 ReleaseFast 测试仍应可接受；Debug 下若过慢，可在 `build.zig` 中保留但记录耗时。
 - 不比较屏幕输出文本，只比较数学结果。
 
-- [ ] **Step 1: 写 Example 1/2 测试（失败或直接通过 P1 API，视实现而定）**
-- [ ] **Step 2: 写 Example 3/4/6 测试（失败）**
-- [ ] **Step 3: 修正 API 缺口，跑全量**
-- [ ] **Step 4: 提交**
+- [x] **Step 1: 写 Example 1/2 测试（失败或直接通过 P1 API，视实现而定）**
+- [x] **Step 2: 写 Example 3/4/6 测试（失败）**
+- [x] **Step 3: 修正 API 缺口，跑全量**
+- [x] **Step 4: 提交**
 
 ```bash
 git commit -am "test: align SEAL examples 1/2/3/4/6 behavior"
