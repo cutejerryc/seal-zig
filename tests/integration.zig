@@ -684,4 +684,5 @@ test "P1 negative matrix" {
 
 test {
     _ = @import("p2_integration.zig");
+    _ = @import("examples.zig");
 }
