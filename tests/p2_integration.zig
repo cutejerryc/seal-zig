@@ -2390,3 +2390,130 @@ test "P2 BFV rotation composes NAF steps on generated keys" {
     try idle.save(&idle_writer);
     try std.testing.expectEqualSlices(u8, ct_bytes, idle_bytes);
 }
+
+test "P2 negative matrix across schemes, forms and levels" {
+    const allocator = std.testing.allocator;
+    var raw = try p2.loadBgvBasic(allocator, @embedFile("kat/p2_bgv_basic.json"));
+    defer raw.deinit();
+    var fx = try bgvFixtureModuli(allocator, raw.poly_modulus_degree, raw.coeff_modulus, raw.plain_modulus);
+    defer fx.deinit();
+
+    var secret = try seal.keys.SecretKey.load(allocator, &fx.ctx, raw.secret_key);
+    defer secret.deinit();
+    var relin = try seal.keys.RelinKeys.load(allocator, &fx.ctx, raw.relin_keys);
+    defer relin.deinit();
+    var gk = try seal.keys.GaloisKeys.load(allocator, &fx.ctx, raw.galois_keys);
+    defer gk.deinit();
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &fx.ctx, raw.ciphertext);
+    defer ct.deinit();
+
+    var plain = try seal.plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try plain.resize(8);
+    for (plain.data, 0..) |*value, i| value.* = i + 1;
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    defer evaluator.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &fx.ctx, &secret);
+
+    // Coefficient-form BGV ciphertexts are rejected by every BGV entry point.
+    var coeff_ct = try evaluator.transformFromNtt(&ct);
+    defer coeff_ct.deinit();
+    try std.testing.expectError(error.InvalidArgument, evaluator.add(&coeff_ct, &ct));
+    try std.testing.expectError(error.InvalidArgument, evaluator.sub(&coeff_ct, &ct));
+    try std.testing.expectError(error.InvalidArgument, evaluator.multiply(&coeff_ct, &ct));
+    try std.testing.expectError(error.InvalidArgument, evaluator.square(&coeff_ct));
+    try std.testing.expectError(error.InvalidArgument, evaluator.relinearize(&coeff_ct, &relin));
+    try std.testing.expectError(error.InvalidArgument, evaluator.addPlain(&coeff_ct, &plain));
+    try std.testing.expectError(error.InvalidArgument, evaluator.subPlain(&coeff_ct, &plain));
+    try std.testing.expectError(error.InvalidArgument, evaluator.multiplyPlain(&coeff_ct, &plain));
+    try std.testing.expectError(error.InvalidArgument, evaluator.modSwitchToNext(&coeff_ct));
+    try std.testing.expectError(error.InvalidArgument, evaluator.applyGalois(&coeff_ct, 3, &gk));
+    try std.testing.expectError(error.InvalidArgument, evaluator.rotateRows(&coeff_ct, 1, &gk));
+    try std.testing.expectError(error.InvalidArgument, evaluator.rotateColumns(&coeff_ct, &gk));
+    try std.testing.expectError(error.InvalidArgument, dec.decrypt(&coeff_ct));
+    try std.testing.expectError(error.InvalidArgument, dec.invariantNoiseBudget(&coeff_ct));
+
+    // Different correction factors add with balancing; a zero factor is invalid.
+    var cf2 = try ct.clone(allocator);
+    defer cf2.deinit();
+    cf2.correction_factor = 2;
+    var balanced = try evaluator.add(&ct, &cf2);
+    defer balanced.deinit();
+    cf2.correction_factor = 0;
+    try std.testing.expectError(error.InvalidArgument, evaluator.add(&ct, &cf2));
+    try std.testing.expectError(error.InvalidArgument, evaluator.sub(&ct, &cf2));
+
+    // NTT-form plaintexts are only accepted by multiplyPlain.
+    var ntt_plain = try seal.plaintext.Plaintext.init(allocator);
+    defer ntt_plain.deinit();
+    try ntt_plain.resize(8);
+    ntt_plain.parms_id = fx.ctx.firstParmsId();
+    try std.testing.expectError(error.InvalidArgument, evaluator.addPlain(&ct, &ntt_plain));
+    try std.testing.expectError(error.InvalidArgument, evaluator.subPlain(&ct, &ntt_plain));
+
+    // The two-prime KAT context has a single data level, already last.
+    try std.testing.expectError(error.InvalidArgument, evaluator.modSwitchToNext(&ct));
+
+    // Pure key-level ciphertexts are not evaluable.
+    var key_ct = try seal.ciphertext.Ciphertext.init(allocator);
+    defer key_ct.deinit();
+    try key_ct.resize(&fx.ctx, fx.ctx.keyParmsId(), 2);
+    try std.testing.expectError(error.InvalidArgument, evaluator.add(&key_ct, &ct));
+    try std.testing.expectError(error.InvalidArgument, evaluator.multiply(&key_ct, &ct));
+    try std.testing.expectError(error.InvalidArgument, evaluator.modSwitchToNext(&key_ct));
+    try std.testing.expectError(error.InvalidArgument, dec.decrypt(&key_ct));
+
+    // The KAT Galois keys cover elts {3, 2N-1}; elt 9 is missing.
+    try std.testing.expectError(error.InvalidArgument, evaluator.applyGalois(&ct, 9, &gk));
+
+    // ---- BFV branch ----
+    var bfv_fx = try bfvFixtureModuli(allocator, 2048, &.{ 134111233, 134176769 }, 65537);
+    defer bfv_fx.deinit();
+    var keygen = try seal.key_generator.KeyGenerator.init(
+        allocator,
+        &bfv_fx.ctx,
+        .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+    );
+    defer keygen.deinit();
+    var bfv_relin = try keygen.createRelinKeys();
+    defer bfv_relin.deinit();
+    var bfv_gk = try keygen.createGaloisKeys(&.{1});
+    defer bfv_gk.deinit();
+
+    var bfv_plain = try seal.plaintext.Plaintext.init(allocator);
+    defer bfv_plain.deinit();
+    try bfv_plain.resize(8);
+    for (bfv_plain.data, 0..) |*value, i| value.* = i + 1;
+    var enc = seal.encryptor.Encryptor.init(allocator, &bfv_fx.ctx, .{ 2, 4, 6, 8, 10, 12, 14, 16 });
+    defer enc.deinit();
+    enc.setSecretKey(keygen.secretKey());
+    var bfv_ct = try enc.encryptSymmetric(&bfv_plain);
+    defer bfv_ct.deinit();
+
+    var bfv_evaluator = seal.evaluator.Evaluator.init(allocator, &bfv_fx.ctx);
+    defer bfv_evaluator.deinit();
+    var bfv_dec = seal.decryptor.Decryptor.init(allocator, &bfv_fx.ctx, keygen.secretKey());
+
+    // A BFV evaluator rejects ciphertexts of another context or scheme.
+    try std.testing.expectError(error.InvalidArgument, bfv_evaluator.add(&ct, &ct));
+    try std.testing.expectError(error.InvalidArgument, bfv_evaluator.multiply(&ct, &ct));
+    try std.testing.expectError(error.InvalidArgument, bfv_evaluator.modSwitchToNext(&ct));
+
+    // NTT-form BFV ciphertexts only support transforms and same-form addition.
+    var bfv_ntt = try bfv_evaluator.transformToNtt(&bfv_ct);
+    defer bfv_ntt.deinit();
+    try std.testing.expectError(error.InvalidArgument, bfv_dec.decrypt(&bfv_ntt));
+    try std.testing.expectError(error.InvalidArgument, bfv_dec.invariantNoiseBudget(&bfv_ntt));
+    try std.testing.expectError(error.InvalidArgument, bfv_evaluator.multiply(&bfv_ntt, &bfv_ntt));
+    try std.testing.expectError(error.InvalidArgument, bfv_evaluator.square(&bfv_ntt));
+    try std.testing.expectError(error.InvalidArgument, bfv_evaluator.relinearize(&bfv_ntt, &bfv_relin));
+    try std.testing.expectError(error.InvalidArgument, bfv_evaluator.addPlain(&bfv_ntt, &bfv_plain));
+    try std.testing.expectError(error.InvalidArgument, bfv_evaluator.subPlain(&bfv_ntt, &bfv_plain));
+    // SEAL multiply_plain accepts every form combination, including an
+    // NTT-form ciphertext with a coefficient-form plaintext.
+    var ntt_product = try bfv_evaluator.multiplyPlain(&bfv_ntt, &bfv_plain);
+    defer ntt_product.deinit();
+    try std.testing.expectError(error.InvalidArgument, bfv_evaluator.rotateRows(&bfv_ntt, 1, &bfv_gk));
+    try std.testing.expectError(error.InvalidArgument, bfv_evaluator.applyGalois(&bfv_ntt, 3, &bfv_gk));
+}
