@@ -12,6 +12,8 @@ const common = @import("../common.zig");
 const context = @import("../context.zig");
 const ciphertext = @import("../ciphertext.zig");
 const plaintext = @import("../plaintext.zig");
+const keys = @import("../keys.zig");
+const rlwe = @import("../core/rlwe.zig");
 const mod_arith = @import("../core/mod_arith.zig");
 
 pub fn validate(
@@ -22,6 +24,8 @@ pub fn validate(
     const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
     if (level.params.scheme != .ckks) return error.InvalidArgument;
     if (!ct.is_ntt_form) return error.InvalidArgument;
+    // SEAL `is_metadata_valid_for` with `allow_pure_key_levels = false`.
+    if (level.chain_index > ctx.firstContextData().chain_index) return error.InvalidArgument;
     if (ct.size < limits.min_ciphertext_size or ct.size > limits.max_ciphertext_size) {
         return error.InvalidArgument;
     }
@@ -269,4 +273,137 @@ pub fn multiplyPlain(
     }
     result.scale = scale;
     return result;
+}
+
+/// SEAL `is_transparent`: a ciphertext whose every coefficient is zero. The
+/// reference build defines SEAL_THROW_ON_TRANSPARENT_CIPHERTEXT, so SEAL
+/// throws logic_error for such results; the port maps it to InvalidState.
+fn isTransparent(ct: *const ciphertext.Ciphertext) bool {
+    for (ct.data) |value| {
+        if (value != 0) return false;
+    }
+    return true;
+}
+
+/// SEAL `ckks_multiply`: both operands NTT-form at the same level; the
+/// convolution is a per-limb pointwise product accumulation (sizes combine as
+/// `s1 + s2 - 1`) and the scales multiply with a bounds check.
+pub fn multiply(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    a: *const ciphertext.Ciphertext,
+    b: *const ciphertext.Ciphertext,
+) errors.Error!ciphertext.Ciphertext {
+    // SEAL `ckks_multiply` checks metadata and parameter match but, unlike
+    // addition, does not require equal operand scales.
+    const level = try validate(ctx, a);
+    _ = try validate(ctx, b);
+    if (!std.mem.eql(u64, &a.parms_id, &b.parms_id)) return error.InvalidArgument;
+    if (a.correction_factor != 1 or b.correction_factor != 1) return error.InvalidArgument;
+    if (a.size < 2 or b.size < 2) return error.InvalidArgument;
+    const dest_size = a.size + b.size - 1;
+    if (dest_size > limits.max_ciphertext_size) return error.InvalidArgument;
+    const degree = level.params.poly_modulus_degree;
+    const cms = level.params.coeff_modulus.len;
+
+    // SEAL multiplies in place over a resized copy of `a`; the port copies
+    // `a` into the result and applies the same update order per limb:
+    // c2' = c1*d1, tmp = c1*d0, c1' = c0*d1 + tmp, c0' = c0*d0.
+    var result = try ciphertext.Ciphertext.init(allocator);
+    errdefer result.deinit();
+    try result.resizeWithShape(dest_size, degree, cms);
+    result.parms_id = a.parms_id;
+    result.is_ntt_form = true;
+    result.scale = a.scale;
+    result.correction_factor = 1;
+    @memcpy(result.data[0..a.data.len], a.data);
+
+    const tmp = try allocator.alloc(u64, degree);
+    defer allocator.free(tmp);
+
+    if (dest_size == 3) {
+        for (0..cms) |i| {
+            const q = level.params.coeff_modulus[i].value;
+            const r0 = result.poly(0)[i * degree ..][0..degree];
+            const r1 = result.poly(1)[i * degree ..][0..degree];
+            const r2 = result.poly(2)[i * degree ..][0..degree];
+            const d0 = b.polyConst(0)[i * degree ..][0..degree];
+            const d1 = b.polyConst(1)[i * degree ..][0..degree];
+            for (0..degree) |c| {
+                r2[c] = mod_arith.multiplyMod(r1[c], d1[c], q);
+                tmp[c] = mod_arith.multiplyMod(r1[c], d0[c], q);
+                r1[c] = mod_arith.addMod(mod_arith.multiplyMod(r0[c], d1[c], q), tmp[c], q);
+                r0[c] = mod_arith.multiplyMod(r0[c], d0[c], q);
+            }
+        }
+    } else {
+        for (0..dest_size) |k| {
+            const u_start = if (k >= b.size) k - (b.size - 1) else 0;
+            const u_end = @min(k, a.size - 1);
+            for (0..cms) |i| {
+                const q = level.params.coeff_modulus[i].value;
+                const dst = result.poly(k)[i * degree ..][0..degree];
+                // The copy of `a` occupies the first a.size polys; output
+                // polys beyond that start at zero.
+                for (0..degree) |c| {
+                    var acc: u64 = 0;
+                    var u = u_start;
+                    while (u <= u_end) : (u += 1) {
+                        const v = k - u;
+                        const au = a.polyConst(u)[i * degree + c];
+                        const bv = b.polyConst(v)[i * degree + c];
+                        acc = mod_arith.addMod(acc, mod_arith.multiplyMod(au, bv, q), q);
+                    }
+                    dst[c] = acc;
+                }
+            }
+        }
+    }
+
+    const scale = a.scale * b.scale;
+    if (!common.isScaleWithinBoundsCkks(scale, level.total_coeff_modulus_bit_count)) {
+        return error.InvalidArgument;
+    }
+    result.scale = scale;
+    if (isTransparent(&result)) return error.InvalidState;
+    return result;
+}
+
+/// SEAL `ckks_square`: for size-2 ciphertexts the dedicated path computes
+/// (c1^2, 2*c0*c1, c0^2), which is byte-identical to the convolution in
+/// `multiply`; other sizes take SEAL's multiply fallback.
+pub fn square(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    a: *const ciphertext.Ciphertext,
+) errors.Error!ciphertext.Ciphertext {
+    return multiply(allocator, ctx, a, a);
+}
+
+/// CKKS relinearization: key-switch every component above the first two into
+/// components 0 and 1, then resize to two. The scale is left untouched.
+pub fn relinearize(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    relin_keys: *const keys.RelinKeys,
+) errors.Error!ciphertext.Ciphertext {
+    _ = try validate(ctx, ct);
+    if (ct.size < 3) return error.InvalidArgument;
+    if (!std.mem.eql(u64, &relin_keys.inner.parms_id, &ctx.keyParmsId())) {
+        return error.InvalidKey;
+    }
+
+    var current = try ct.clone(allocator);
+    errdefer current.deinit();
+    while (current.size > 2) {
+        const key_power = current.size - 1;
+        const key_index = key_power - 2;
+        if (key_index >= relin_keys.inner.keys.len) return error.InvalidKey;
+        const next = try rlwe.keySwitch(allocator, ctx, &current, &relin_keys.inner, key_index);
+        current.deinit();
+        current = next;
+    }
+    if (isTransparent(&current)) return error.InvalidState;
+    return current;
 }

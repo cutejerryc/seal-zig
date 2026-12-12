@@ -872,3 +872,214 @@ test "P3 CKKS evaluator rejects scale and form mismatches" {
     try fx.encoder.encodeVector(&values, fx.ctx.firstParmsId(), 1048576.0, &plain_a);
     try std.testing.expectError(error.InvalidArgument, evaluator.addPlain(&ct_a, &plain_a));
 }
+
+fn saveCtBytes(allocator: std.mem.Allocator, ct: *const seal.ciphertext.Ciphertext) ![]u8 {
+    const buffer = try allocator.alloc(u8, ct.saveSize());
+    errdefer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try ct.save(&writer);
+    std.debug.assert(writer.pos == buffer.len);
+    return buffer;
+}
+
+test "P3 CKKS evaluator multiply, square and relinearize match SEAL KAT bytes" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksBasic(allocator, @embedFile("kat/p3_ckks_basic.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .ckks);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &ctx, raw.ciphertext);
+    defer ct.deinit();
+    var relin_keys = try seal.keys.RelinKeys.load(allocator, &ctx, raw.relin_keys);
+    defer relin_keys.deinit();
+    var sk = try seal.keys.SecretKey.load(allocator, &ctx, raw.secret_key);
+    defer sk.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &ctx, &sk);
+    var encoder = try seal.ckksencoder.CkksEncoder.init(allocator, &ctx);
+    defer encoder.deinit();
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &ctx);
+    const slots = try allocator.alloc(seal.core.ckks_fft.Complex, encoder.slotCount());
+    defer allocator.free(slots);
+
+    // multiply(ciphertext, ciphertext) is the SEAL oracle's product path.
+    var product = try evaluator.multiply(&ct, &ct);
+    defer product.deinit();
+    try std.testing.expectEqual(@as(usize, 3), product.size);
+    try std.testing.expectEqual(raw.scale * raw.scale, product.scale);
+    {
+        const bytes = try saveCtBytes(allocator, &product);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, raw.product, bytes);
+    }
+
+    var square = try evaluator.square(&ct);
+    defer square.deinit();
+    {
+        const bytes = try saveCtBytes(allocator, &square);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, raw.square, bytes);
+    }
+
+    var relin = try evaluator.relinearize(&product, &relin_keys);
+    defer relin.deinit();
+    try std.testing.expectEqual(@as(usize, 2), relin.size);
+    try std.testing.expectEqual(raw.scale * raw.scale, relin.scale);
+    {
+        const bytes = try saveCtBytes(allocator, &relin);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, raw.relin, bytes);
+    }
+
+    // The product decrypts to the squared slots, byte-exactly.
+    var plain_product = try dec.decrypt(&product);
+    defer plain_product.deinit();
+    {
+        const bytes = try saveBytes(allocator, &plain_product);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, raw.product_decrypted, bytes);
+    }
+    try encoder.decode(&plain_product, slots);
+    for (raw.product_decoded_re, 0..) |expected, i| {
+        try std.testing.expectApproxEqAbs(expected, slots[i].re, 1e-3);
+        try std.testing.expectApproxEqAbs(raw.product_decoded_im[i], slots[i].im, 1e-3);
+    }
+
+    var plain_relin = try dec.decrypt(&relin);
+    defer plain_relin.deinit();
+    {
+        const bytes = try saveBytes(allocator, &plain_relin);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, raw.relin_decrypted, bytes);
+    }
+}
+
+test "P3 CKKS multiply and relinearize round trips with fresh keys" {
+    const allocator = std.testing.allocator;
+    var fx = try CkksKeyFixture.create(allocator, 4096, &.{ 40, 30, 30 }, .{ 21, 22, 23, 24, 25, 26, 27, 28 });
+    defer fx.destroy();
+
+    const scale = 1073741824.0; // 2^30
+    const values_a = [_]seal.core.ckks_fft.Complex{
+        .{ .re = 1.0, .im = 0.5 }, .{ .re = -2.0, .im = 0.25 }, .{ .re = 3.0, .im = -1.0 },
+    };
+    const values_b = [_]seal.core.ckks_fft.Complex{
+        .{ .re = 0.25, .im = -0.5 }, .{ .re = 1.5, .im = 1.0 }, .{ .re = -0.5, .im = 2.0 },
+    };
+
+    var plain_a = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_a.deinit();
+    var plain_b = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_b.deinit();
+    var ct_a = try fx.encryptValues(&values_a, scale, &plain_a);
+    defer ct_a.deinit();
+    var ct_b = try fx.encryptValues(&values_b, scale, &plain_b);
+    defer ct_b.deinit();
+
+    var relin_keys = try fx.keygen.createRelinKeys();
+    defer relin_keys.deinit();
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    const slots = try allocator.alloc(seal.core.ckks_fft.Complex, fx.encoder.slotCount());
+    defer allocator.free(slots);
+
+    // multiply: size 3 with the squared scale, then relinearize back to size 2.
+    var product = try evaluator.multiply(&ct_a, &ct_b);
+    defer product.deinit();
+    try std.testing.expectEqual(@as(usize, 3), product.size);
+    try std.testing.expectEqual(scale * scale, product.scale);
+    try std.testing.expect(product.is_ntt_form);
+
+    var relin = try evaluator.relinearize(&product, &relin_keys);
+    defer relin.deinit();
+    try std.testing.expectEqual(@as(usize, 2), relin.size);
+    try std.testing.expectEqual(scale * scale, relin.scale);
+    try fx.decryptSlots(&relin, slots);
+    for (values_a, 0..) |va, i| {
+        const expected_re = va.re * values_b[i].re - va.im * values_b[i].im;
+        const expected_im = va.re * values_b[i].im + va.im * values_b[i].re;
+        try std.testing.expectApproxEqAbs(expected_re, slots[i].re, 1e-2);
+        try std.testing.expectApproxEqAbs(expected_im, slots[i].im, 1e-2);
+    }
+
+    // square agrees with multiplying the ciphertext by itself.
+    var sq = try evaluator.square(&ct_a);
+    defer sq.deinit();
+    var sq_relin = try evaluator.relinearize(&sq, &relin_keys);
+    defer sq_relin.deinit();
+    try fx.decryptSlots(&sq_relin, slots);
+    for (values_a, 0..) |va, i| {
+        try std.testing.expectApproxEqAbs(va.re * va.re - va.im * va.im, slots[i].re, 1e-2);
+        try std.testing.expectApproxEqAbs(2 * va.re * va.im, slots[i].im, 1e-2);
+    }
+
+    // CKKS multiplication does not require equal operand scales.
+    var plain_small = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_small.deinit();
+    var ct_small = try fx.encryptValues(&values_b, 1048576.0, &plain_small);
+    defer ct_small.deinit();
+    var mixed = try evaluator.multiply(&ct_a, &ct_small);
+    defer mixed.deinit();
+    try std.testing.expectEqual(scale * 1048576.0, mixed.scale);
+
+    // Relinearizing a size-2 ciphertext is rejected.
+    try std.testing.expectError(error.InvalidArgument, evaluator.relinearize(&ct_a, &relin_keys));
+}
+
+test "P3 key switching works below the first data level for BFV and BGV" {
+    const allocator = std.testing.allocator;
+    inline for (.{ .bfv, .bgv }) |scheme| {
+        var parms = try seal.params.EncryptionParameters.init(allocator, scheme);
+        defer parms.deinit();
+        try parms.setPolyModulusDegree(4096);
+        const mods = try seal.modulus.CoeffModulus.create(allocator, 4096, &.{ 30, 30, 30 });
+        defer allocator.free(mods);
+        try parms.setCoeffModulus(mods);
+        try parms.setPlainModulus(65537);
+        var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+        defer ctx.deinit();
+
+        var keygen = try seal.key_generator.KeyGenerator.init(allocator, &ctx, .{ 31, 32, 33, 34, 35, 36, 37, 38 });
+        defer keygen.deinit();
+        var relin_keys = try keygen.createRelinKeys();
+        defer relin_keys.deinit();
+        const sk = keygen.secretKey();
+        var encryptor = seal.encryptor.Encryptor.init(allocator, &ctx, .{ 41, 42, 43, 44, 45, 46, 47, 48 });
+        defer encryptor.deinit();
+        encryptor.setSecretKey(sk);
+        var dec = seal.decryptor.Decryptor.init(allocator, &ctx, sk);
+        var evaluator = seal.evaluator.Evaluator.init(allocator, &ctx);
+
+        // Encrypt at the first level, mod switch to the deepest level, then
+        // key switch a size-3 ciphertext there.
+        var plain = try seal.plaintext.Plaintext.init(allocator);
+        defer plain.deinit();
+        try plain.resize(4096);
+        for (plain.data, 0..) |*value, i| value.* = @intCast(i % 100);
+        var ct = try encryptor.encryptSymmetric(&plain);
+        defer ct.deinit();
+        try std.testing.expectEqual(ctx.firstParmsId(), ct.parms_id);
+
+        var deep = try evaluator.modSwitchToNext(&ct);
+        defer deep.deinit();
+        try std.testing.expectEqual(ctx.lastParmsId(), deep.parms_id);
+
+        var grown = try deep.clone(allocator);
+        defer grown.deinit();
+        try grown.resizeWithShape(3, 4096, 1);
+        var switched = try seal.core.rlwe.keySwitch(allocator, &ctx, &grown, &relin_keys.inner, 0);
+        defer switched.deinit();
+        try std.testing.expectEqual(ctx.lastParmsId(), switched.parms_id);
+
+        var decrypted = try dec.decrypt(&switched);
+        defer decrypted.deinit();
+        try std.testing.expectEqualSlices(u64, plain.data, decrypted.data);
+    }
+}

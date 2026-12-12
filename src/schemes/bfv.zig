@@ -345,7 +345,6 @@ pub fn relinearize(
     const level = try validate(ctx, ct);
     _ = level;
     if (ct.is_ntt_form or ct.size < 3) return error.InvalidArgument;
-    if (!std.mem.eql(u64, &ct.parms_id, &ctx.firstParmsId())) return error.InvalidArgument;
     if (!std.mem.eql(u64, &relin_keys.inner.parms_id, &ctx.keyParmsId())) {
         return error.InvalidKey;
     }

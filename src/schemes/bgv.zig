@@ -656,7 +656,6 @@ pub fn relinearize(
     if (ct.correction_factor == 0 or ct.correction_factor >= t) {
         return error.InvalidArgument;
     }
-    if (!std.mem.eql(u64, &ct.parms_id, &ctx.firstParmsId())) return error.InvalidArgument;
     if (!std.mem.eql(u64, &relin_keys.inner.parms_id, &ctx.keyParmsId())) {
         return error.InvalidKey;
     }

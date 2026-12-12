@@ -92,6 +92,7 @@ pub const Evaluator = struct {
         return switch (try self.scheme()) {
             .bfv => bfv.multiply(self.allocator, self.ctx, a, b),
             .bgv => bgv.multiply(self.allocator, self.ctx, a, b),
+            .ckks => ckks.multiply(self.allocator, self.ctx, a, b),
             else => error.InvalidArgument,
         };
     }
@@ -103,6 +104,7 @@ pub const Evaluator = struct {
         return switch (try self.scheme()) {
             .bfv => bfv.square(self.allocator, self.ctx, a),
             .bgv => bgv.square(self.allocator, self.ctx, a),
+            .ckks => ckks.square(self.allocator, self.ctx, a),
             else => error.InvalidArgument,
         };
     }
@@ -115,6 +117,7 @@ pub const Evaluator = struct {
         return switch (try self.scheme()) {
             .bfv => bfv.relinearize(self.allocator, self.ctx, ct, relin_keys),
             .bgv => bgv.relinearize(self.allocator, self.ctx, ct, relin_keys),
+            .ckks => ckks.relinearize(self.allocator, self.ctx, ct, relin_keys),
             else => error.InvalidArgument,
         };
     }

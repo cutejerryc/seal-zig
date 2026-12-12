@@ -658,6 +658,146 @@ fn keySwitchPolyBfv(
     }
 }
 
+/// SEAL `kswitch_mod_down_ckks`: `out = addend + qk^(-1) * (prod - NTT(t_last + fix)) mod qi`,
+/// with everything in NTT form. `prod` is component `k` of the dot product at
+/// limb `i`; `t_last_row` is the rounded special-prime remainder in coefficient
+/// form (< qk); `fix = qi - qk_half mod qi` is always applied; `t_last_row` is
+/// reduced modulo qi only when `qk > qi`.
+fn keySwitchModDownCkks(
+    degree: usize,
+    prod: []const u64,
+    t_last_row: []const u64,
+    addend: []const u64,
+    out: []u64,
+    qk: u64,
+    qi: u64,
+    qk_half: u64,
+    inv_qk: u64,
+    table: *const ntt.NttTables,
+    scratch: []u64,
+) void {
+    const t_ntt = scratch[0..degree];
+    const reduce_t_last = qk > qi;
+    const fix = qi - (qk_half % qi);
+    for (0..degree) |c| {
+        const reduced_t = if (reduce_t_last) t_last_row[c] % qi else t_last_row[c];
+        t_ntt[c] = (reduced_t + fix) % qi;
+    }
+    ntt.forward(table, t_ntt);
+    for (0..degree) |c| {
+        const delta = prod[c] + 4 * qi - t_ntt[c];
+        out[c] = mod_arith.addMod(
+            addend[c],
+            mod_arith.multiplyMod(@intCast(delta % qi), inv_qk, qi),
+            qi,
+        );
+    }
+}
+
+/// Key-switches one NTT-form target polynomial (a ciphertext-level limb
+/// block) into two output components, SEAL's CKKS `switch_key` path. The
+/// digits are the coefficient-form RNS limbs of the target; the mod-down
+/// rounds through the special prime and never touches the scale.
+fn keySwitchPolyCkks(
+    allocator: std.mem.Allocator,
+    level: *const context.ContextData,
+    key_data: *const context.ContextData,
+    degree: usize,
+    decomp: usize,
+    target: []const u64,
+    key_vector: []const keys.PublicKey,
+    result: *ciphertext.Ciphertext,
+) errors.Error!void {
+    const key_cms = key_data.params.coeff_modulus.len;
+    const special = key_cms - 1;
+
+    // Target digits in coefficient form (SEAL `kswitch_target_to_coeff_form`).
+    const t_target = try allocator.alloc(u64, decomp * degree);
+    defer allocator.free(t_target);
+    for (0..decomp) |j| {
+        const block = t_target[j * degree ..][0..degree];
+        @memcpy(block, target[j * degree ..][0..degree]);
+        ntt.inverse(&level.ntt_tables[j], block);
+    }
+
+    // Dot products: prods[k][i] is component k modulo data limb i, and
+    // t_last[k] is the special-prime product in NTT form.
+    const prods = try allocator.alloc(u64, 2 * decomp * degree);
+    defer allocator.free(prods);
+    @memset(prods, 0);
+    const t_last = try allocator.alloc(u64, 2 * degree);
+    defer allocator.free(t_last);
+    @memset(t_last, 0);
+    const digit = try allocator.alloc(u64, degree);
+    defer allocator.free(digit);
+
+    const prods0 = prods[0 .. decomp * degree];
+    const prods1 = prods[decomp * degree .. 2 * decomp * degree];
+
+    for (0..decomp + 1) |i| {
+        const key_rns = if (i == decomp) special else i;
+        const q = key_data.params.coeff_modulus[key_rns].value;
+        const table = &key_data.ntt_tables[key_rns];
+        const acc0 = if (i < decomp) prods0[i * degree ..][0..degree] else t_last[0..degree];
+        const acc1 = if (i < decomp) prods1[i * degree ..][0..degree] else t_last[degree..];
+
+        for (0..decomp) |j| {
+            // Digit j is already an NTT modulo the same modulus when j == i.
+            const src: []const u64 = if (i < decomp and j == i)
+                target[j * degree ..][0..degree]
+            else blk: {
+                for (0..degree) |c| digit[c] = t_target[j * degree + c] % q;
+                ntt.forward(table, digit);
+                break :blk digit[0..degree];
+            };
+            const pk0 = key_vector[j].ct.polyConst(0)[key_rns * degree ..][0..degree];
+            const pk1 = key_vector[j].ct.polyConst(1)[key_rns * degree ..][0..degree];
+            for (0..degree) |c| {
+                acc0[c] = mod_arith.addMod(acc0[c], mod_arith.multiplyMod(src[c], pk0[c], q), q);
+                acc1[c] = mod_arith.addMod(acc1[c], mod_arith.multiplyMod(src[c], pk1[c], q), q);
+            }
+        }
+    }
+
+    // The special-prime part moves to coefficient form and gains
+    // (qk - 1) / 2 to turn flooring into rounding.
+    const qk = key_data.params.coeff_modulus[special].value;
+    const qk_half = qk >> 1;
+    ntt.inverse(&key_data.ntt_tables[special], t_last[0..degree]);
+    ntt.inverse(&key_data.ntt_tables[special], t_last[degree..]);
+    for (0..2 * degree) |c| {
+        t_last[c] = if (t_last[c] + qk_half >= qk) t_last[c] + qk_half - qk else t_last[c] + qk_half;
+    }
+
+    const delta = try allocator.alloc(u64, degree);
+    defer allocator.free(delta);
+    for (0..decomp) |i| {
+        const qi = level.params.coeff_modulus[i].value;
+        const inv_qk = key_data.rns_tool.inv_q_last_mod_q[i].operand;
+        for (0..2) |k| {
+            const last_block = t_last[k * degree ..][0..degree];
+            const prod_block = if (k == 0)
+                prods0[i * degree ..][0..degree]
+            else
+                prods1[i * degree ..][0..degree];
+            const out = result.poly(k)[i * degree ..][0..degree];
+            keySwitchModDownCkks(
+                degree,
+                prod_block,
+                last_block,
+                out,
+                out,
+                qk,
+                qi,
+                qk_half,
+                inv_qk,
+                &key_data.ntt_tables[i],
+                delta,
+            );
+        }
+    }
+}
+
 fn keySwitchPolyBgv(
     allocator: std.mem.Allocator,
     level: *const context.ContextData,
@@ -772,8 +912,9 @@ fn keySwitchPolyBgv(
 
 /// Key-switches one target polynomial into two output components using the
 /// `key_index`-th key vector. BFV targets are coefficient-form digits; BGV
-/// targets are NTT-form digits at the first data level. The result always has
-/// size two, `cf=1`, `scale=1`, and the scheme's natural form.
+/// and CKKS targets are NTT-form digits. Any data level works: the key level
+/// holds every modulus and each data level keeps a prefix of them. The result
+/// always has size two, `cf=1`, `scale=1`, and the scheme's natural form.
 pub fn keySwitchPoly(
     allocator: std.mem.Allocator,
     ctx: *const context.SealContext,
@@ -785,8 +926,7 @@ pub fn keySwitchPoly(
     if (!ctx.parametersSet()) return error.InvalidArgument;
     const level = ctx.getContextData(parms_id) orelse return error.InvalidArgument;
     const scheme = level.params.scheme;
-    if (scheme != .bfv and scheme != .bgv) return error.InvalidArgument;
-    if (!std.mem.eql(u64, &parms_id, &ctx.firstParmsId())) return error.InvalidArgument;
+    if (scheme != .bfv and scheme != .bgv and scheme != .ckks) return error.InvalidArgument;
     if (!std.mem.eql(u64, &key_set.parms_id, &ctx.keyParmsId())) return error.InvalidArgument;
     if (key_index >= key_set.keys.len) return error.InvalidArgument;
 
@@ -794,8 +934,11 @@ pub fn keySwitchPoly(
     const degree = level.params.poly_modulus_degree;
     const decomp = level.params.coeff_modulus.len;
     const key_cms = key_data.params.coeff_modulus.len;
+    // The ciphertext level holds a prefix of the key level's moduli; the
+    // remaining special prime is reserved for the mod-down. Deeper data
+    // levels simply use fewer digits.
     if (degree == 0 or degree != key_data.params.poly_modulus_degree or
-        decomp == 0 or decomp + 1 != key_cms)
+        decomp == 0 or decomp >= key_cms)
     {
         return error.InvalidArgument;
     }
@@ -826,9 +969,21 @@ pub fn keySwitchPoly(
             key_vector,
             &result,
         );
-    } else {
+    } else if (scheme == .bgv) {
         result.is_ntt_form = true;
         try keySwitchPolyBgv(
+            allocator,
+            level,
+            key_data,
+            degree,
+            decomp,
+            target,
+            key_vector,
+            &result,
+        );
+    } else {
+        result.is_ntt_form = true;
+        try keySwitchPolyCkks(
             allocator,
             level,
             key_data,
@@ -844,9 +999,8 @@ pub fn keySwitchPoly(
 
 /// Switches the last component of `ct` into components 0 and 1 using the
 /// `key_index`-th key vector, then drops that component. BFV coefficient-form
-/// ciphertexts keep their P1 bytes; BGV NTT-form ciphertexts use the BGV
-/// mod-down formula. P2 key switching remains restricted to the first data
-/// level.
+/// ciphertexts keep their P1 bytes; BGV and CKKS NTT-form ciphertexts use
+/// their scheme's mod-down formula.
 pub fn keySwitch(
     allocator: std.mem.Allocator,
     ctx: *const context.SealContext,
@@ -857,14 +1011,13 @@ pub fn keySwitch(
     if (!ctx.parametersSet()) return error.InvalidArgument;
     const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
     const scheme = level.params.scheme;
-    if (scheme != .bfv and scheme != .bgv) return error.InvalidArgument;
+    if (scheme != .bfv and scheme != .bgv and scheme != .ckks) return error.InvalidArgument;
     if (ct.size < 3) return error.InvalidArgument;
     if (scheme == .bfv) {
         if (ct.is_ntt_form) return error.InvalidArgument;
     } else if (!ct.is_ntt_form) {
         return error.InvalidArgument;
     }
-    if (!std.mem.eql(u64, &ct.parms_id, &ctx.firstParmsId())) return error.InvalidArgument;
 
     var switched = try keySwitchPoly(
         allocator,
