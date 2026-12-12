@@ -59,6 +59,20 @@ pub fn negateMod(a: u64, modulus: u64) u64 {
     return if (a == 0) 0 else modulus - a;
 }
 
+/// SEAL `barrett_reduce_64`: reduces a 64-bit input modulo a modulus of at
+/// most 60 bits (`value < 2^64`, `modulus < 2^62`).
+pub fn barrettReduce64(value: u64, modulus: u64) u64 {
+    std.debug.assert(modulus > 1);
+    return value % modulus;
+}
+
+/// SEAL `barrett_reduce_128`: reduces the 128-bit little-endian pair
+/// `(low, high)` modulo a modulus of at most 60 bits.
+pub fn barrettReduce128(low: u64, high: u64, modulus: u64) u64 {
+    std.debug.assert(modulus > 1);
+    return @intCast(((@as(u128, high) << 64) | low) % modulus);
+}
+
 pub fn tryInvert(a: u64, modulus: u64) ?u64 {
     std.debug.assert(modulus > 1);
     if (a == 0 or a >= modulus) return null;
@@ -137,4 +151,19 @@ test "mod inverse" {
     try std.testing.expectEqual(@as(?u64, 5), tryInvert(3, 7));
     try std.testing.expectEqual(@as(?u64, null), tryInvert(2, 4));
     try std.testing.expectEqual(@as(?u64, null), tryInvert(0, 7));
+}
+
+test "barrett reduce matches u128 reference" {
+    const modulus: u64 = 1099511480321;
+    var x: u64 = 0xdeadbeef12345678;
+    for (0..512) |_| {
+        x = x *% 6364136223846793005 +% 1442695040888963407;
+        const low = x;
+        const high = x >> 17;
+        const expected: u128 = ((@as(u128, high) << 64) | low) % modulus;
+        try std.testing.expectEqual(@as(u64, @intCast(expected)), barrettReduce128(low, high, modulus));
+        try std.testing.expectEqual(x % modulus, barrettReduce64(x, modulus));
+    }
+    try std.testing.expectEqual(@as(u64, 0), barrettReduce128(0, 0, modulus));
+    try std.testing.expectEqual(@as(u64, 1), barrettReduce128(1, 0, modulus));
 }

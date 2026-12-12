@@ -1,6 +1,6 @@
-//! `SealContext` and `ContextData` for the BFV/BGV P2 scope.
+//! `SealContext` and `ContextData` for the BFV/BGV/CKKS P3 scope.
 //!
-//! BFV and BGV share the same RNS chain bookkeeping: level 0 is the full
+//! All schemes share the same RNS chain bookkeeping: level 0 is the full
 //! coefficient modulus (the key level), the first data level drops the last
 //! prime, and each further level drops another prime. `first_parms_id`
 //! therefore differs from `key_parms_id` whenever more than one coefficient
@@ -12,9 +12,15 @@
 //! `upper_half_increment[i] = (prod(q) mod t) mod q_i`.
 //! The per-prime quotient `q_i / t` is *not* what BFV uses.
 //!
+//! CKKS has no plain modulus: `using_batching` is always true (the CKKS
+//! encoder works over the slots), `using_fast_plain_lift` is always false,
+//! `plain_upper_half_threshold` is `2^63`,
+//! `plain_upper_half_increment[i] = (2^64 mod q_i) * (q_i - 2) mod q_i`, and
+//! `upper_half_threshold` holds the multi-precision `(prod(q) + 1) / 2`.
+//!
 //! `using_batching` is true exactly when an NTT table for the plain modulus
-//! exists. Each context data level also owns the plain-modulus NTT table and a
-//! Galois tool for BGV batching and rotations.
+//! exists (BFV/BGV) or the scheme is CKKS. Each context data level also owns
+//! a Galois tool for batching rotations.
 
 const std = @import("std");
 const errors = @import("errors.zig");
@@ -25,6 +31,7 @@ const params = @import("params.zig");
 const modulus = @import("modulus.zig");
 const numth = @import("core/numth.zig");
 const ntt = @import("core/ntt.zig");
+const mod_arith = @import("core/mod_arith.zig");
 const rns = @import("core/rns.zig");
 const rnstool = @import("core/rnstool.zig");
 const uint = @import("core/uint.zig");
@@ -69,19 +76,25 @@ pub const ContextData = struct {
     chain_index: usize,
     ntt_tables: []ntt.NttTables,
     /// Present exactly when the plain modulus admits a 2N-th root of unity;
-    /// this is what enables batching.
+    /// this is what enables batching. Always null for CKKS (no plain modulus).
     plain_ntt_tables: ?ntt.NttTables,
     galois_tool: galois.GaloisTool,
     rns_tool: rnstool.RnsTool,
 
-    /// `(prod(q) / t) mod q_i`, in coefficient-modulus order.
+    /// `(prod(q) / t) mod q_i`, in coefficient-modulus order. Empty for CKKS.
     coeff_div_plain_modulus: []u64,
-    /// `(prod(q) mod t) mod q_i`.
+    /// `(prod(q) mod t) mod q_i`. Empty for CKKS.
     upper_half_increment: []u64,
     /// If `using_fast_plain_lift`, `q_i - t` per prime. Otherwise the
-    /// little-endian limbs of `prod(q) - t`.
+    /// little-endian limbs of `prod(q) - t`. For CKKS,
+    /// `(2^64 mod q_i) * (q_i - 2) mod q_i` (SEAL's CKKS increment).
     plain_upper_half_increment: []u64,
+    /// `(t + 1) / 2` for BFV/BGV; `2^63` for CKKS.
     plain_upper_half_threshold: u64,
+    /// Multi-precision `(prod(q) + 1) / 2`. Empty for BFV/BGV (CKKS only).
+    upper_half_threshold: []u64,
+    /// The little-endian limbs of `prod(q)`.
+    total_coeff_modulus: []u64,
     coeff_modulus_mod_plain_modulus: u64,
     total_coeff_modulus_bit_count: usize,
 
@@ -90,6 +103,8 @@ pub const ContextData = struct {
         a.free(self.coeff_div_plain_modulus);
         a.free(self.upper_half_increment);
         a.free(self.plain_upper_half_increment);
+        a.free(self.upper_half_threshold);
+        a.free(self.total_coeff_modulus);
         if (self.plain_ntt_tables) |*table| table.deinit();
         self.galois_tool.deinit();
         self.rns_tool.deinit();
@@ -105,7 +120,7 @@ pub const ContextData = struct {
         sec_level: SecLevel,
         chain_index: usize,
     ) errors.Error!ContextData {
-        if (parms.scheme != .bfv and parms.scheme != .bgv) return error.InvalidParameters;
+        if (parms.scheme == .none) return error.InvalidParameters;
         const degree = parms.poly_modulus_degree;
         if (degree < limits.min_poly_modulus_degree or
             degree > limits.max_poly_modulus_degree or
@@ -126,13 +141,6 @@ pub const ContextData = struct {
             if ((m.value - 1) % @as(u64, @intCast(2 * degree)) != 0) return error.InvalidParameters;
             q_values[i] = m.value;
         }
-        const plain = parms.plain_modulus.value;
-        if (plain < 2 or plain >> @intCast(limits.max_user_mod_bits) != 0) {
-            return error.InvalidParameters;
-        }
-        for (q_values) |q| {
-            if (gcd(q, plain) != 1) return error.InvalidParameters;
-        }
 
         var base_q = try rns.RnsBase.init(allocator, q_values);
         defer base_q.deinit();
@@ -140,7 +148,6 @@ pub const ContextData = struct {
         if (sec_level != .none and total_bits > security.maxBitCount(degree, sec_level)) {
             return error.InvalidParameters;
         }
-        if (!greaterThanU64(base_q.base_prod, plain)) return error.InvalidParameters;
 
         const tables = try allocator.alloc(ntt.NttTables, q_size);
         var tables_initialized: usize = 0;
@@ -154,6 +161,88 @@ pub const ContextData = struct {
             tables_initialized += 1;
         }
 
+        const limb_count = base_q.limb_count;
+        const total_coeff_modulus = try allocator.dupe(u64, base_q.base_prod[0..limb_count]);
+        errdefer allocator.free(total_coeff_modulus);
+
+        var using_descending = true;
+        for (0..q_size - 1) |i| {
+            using_descending = using_descending and q_values[i] > q_values[i + 1];
+        }
+
+        const params_copy = try parms.clone(allocator);
+        errdefer {
+            var copy = params_copy;
+            copy.deinit();
+        }
+
+        var galois_tool = try galois.GaloisTool.init(allocator, degree);
+        errdefer galois_tool.deinit();
+
+        if (parms.scheme == .ckks) {
+            // CKKS has no plain modulus; everything t-dependent is skipped.
+            const plain_increment = try allocator.alloc(u64, q_size);
+            errdefer allocator.free(plain_increment);
+            for (q_values, 0..) |q, i| {
+                const reduced = mod_arith.barrettReduce64(@as(u64, 1) << 63, q);
+                plain_increment[i] = mod_arith.multiplyMod(reduced, q - 2, q);
+            }
+
+            // upper_half_threshold = (prod(q) + 1) / 2; prod(q) is odd, so
+            // this is (prod(q) >> 1) + 1.
+            const upper_threshold = try allocator.alloc(u64, limb_count);
+            errdefer allocator.free(upper_threshold);
+            for (0..limb_count) |i| {
+                const incoming: u1 = if (i + 1 < limb_count) @truncate(base_q.base_prod[i + 1]) else 0;
+                upper_threshold[i] = (base_q.base_prod[i] >> 1) | (@as(u64, incoming) << 63);
+            }
+            upper_threshold[0] += 1;
+
+            var tool = rnstool.RnsTool.initCkks(allocator, degree, q_values) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidParameters,
+            };
+            errdefer tool.deinit();
+
+            return .{
+                .allocator = allocator,
+                .params = params_copy,
+                .parms_id = params_copy.parmsId(),
+                .qualifiers = .{
+                    .parameters_set = true,
+                    .using_fft = true,
+                    .using_ntt = true,
+                    .using_batching = true,
+                    .using_fast_plain_lift = false,
+                    .using_descending_modulus_chain = using_descending,
+                    .sec_level = sec_level,
+                },
+                .chain_index = chain_index,
+                .ntt_tables = tables,
+                .plain_ntt_tables = null,
+                .galois_tool = galois_tool,
+                .rns_tool = tool,
+                .coeff_div_plain_modulus = &.{},
+                .upper_half_increment = &.{},
+                .plain_upper_half_increment = plain_increment,
+                .plain_upper_half_threshold = @as(u64, 1) << 63,
+                .upper_half_threshold = upper_threshold,
+                .total_coeff_modulus = total_coeff_modulus,
+                .coeff_modulus_mod_plain_modulus = 0,
+                .total_coeff_modulus_bit_count = total_bits,
+            };
+        }
+
+        // BFV/BGV: the plain modulus drives batching, lifting and decryption.
+        const plain = parms.plain_modulus.value;
+        if (plain < 2 or plain >> @intCast(limits.max_user_mod_bits) != 0) {
+            return error.InvalidParameters;
+        }
+        for (q_values) |q| {
+            if (gcd(q, plain) != 1) return error.InvalidParameters;
+        }
+        if (!greaterThanU64(base_q.base_prod, plain)) return error.InvalidParameters;
+
         var tool = rnstool.RnsTool.init(allocator, degree, q_values, plain) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidParameters,
@@ -161,7 +250,6 @@ pub const ContextData = struct {
         errdefer tool.deinit();
 
         // Delta = prod(q) / t, decomposed modulo each q_i.
-        const limb_count = tool.base_q.limb_count;
         const quotient = try allocator.alloc(u64, limb_count + 1);
         defer allocator.free(quotient);
         var remainder: [1]u64 = undefined;
@@ -196,17 +284,6 @@ pub const ContextData = struct {
             }
         }
 
-        var using_descending = true;
-        for (0..q_size - 1) |i| {
-            using_descending = using_descending and q_values[i] > q_values[i + 1];
-        }
-
-        const params_copy = try parms.clone(allocator);
-        errdefer {
-            var copy = params_copy;
-            copy.deinit();
-        }
-
         // Batching needs an NTT table for the plain modulus. Allocation
         // failure propagates, but a plain modulus with no suitable root (not
         // prime, even, or not 1 mod 2N) only disables batching.
@@ -216,9 +293,6 @@ pub const ContextData = struct {
             else => null,
         };
         errdefer if (plain_ntt_tables) |*table| table.deinit();
-
-        var galois_tool = try galois.GaloisTool.init(allocator, degree);
-        errdefer galois_tool.deinit();
 
         return .{
             .allocator = allocator,
@@ -242,6 +316,8 @@ pub const ContextData = struct {
             .upper_half_increment = upper_increment,
             .plain_upper_half_increment = plain_increment,
             .plain_upper_half_threshold = (plain + 1) >> 1,
+            .upper_half_threshold = &.{},
+            .total_coeff_modulus = total_coeff_modulus,
             .coeff_modulus_mod_plain_modulus = remainder[0],
             .total_coeff_modulus_bit_count = total_bits,
         };
@@ -531,21 +607,8 @@ test "BFV context still enables batching" {
     try std.testing.expectEqual(@as(usize, 2048), key_data.galois_tool.coeff_count);
 }
 
-test "context rejects non-BFV/BGV schemes" {
+test "context rejects the none scheme" {
     const allocator = std.testing.allocator;
-
-    {
-        var parms = try params.EncryptionParameters.init(allocator, .ckks);
-        defer parms.deinit();
-        try parms.setPolyModulusDegree(2048);
-        const mods = try modulus.CoeffModulus.create(allocator, 2048, &.{27});
-        defer allocator.free(mods);
-        try parms.setCoeffModulus(mods);
-        try std.testing.expectError(
-            error.InvalidParameters,
-            SealContext.init(allocator, &parms, true, .tc128),
-        );
-    }
 
     {
         var parms = try params.EncryptionParameters.init(allocator, .none);
@@ -555,6 +618,63 @@ test "context rejects non-BFV/BGV schemes" {
             SealContext.init(allocator, &parms, true, .tc128),
         );
     }
+}
+
+test "CKKS context builds qualifiers and CKKS-specific data" {
+    const allocator = std.testing.allocator;
+    var parms = try params.EncryptionParameters.init(allocator, .ckks);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(4096);
+    const mods = try modulus.CoeffModulus.create(allocator, 4096, &.{ 40, 30, 30 });
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+
+    var ctx = try SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    try std.testing.expect(ctx.parametersSet());
+    try std.testing.expectEqual(@as(usize, 3), ctx.levels.len);
+    const key_data = ctx.keyContextData();
+    try std.testing.expect(key_data.qualifiers.using_fft);
+    try std.testing.expect(key_data.qualifiers.using_ntt);
+    try std.testing.expect(key_data.qualifiers.using_batching);
+    try std.testing.expect(!key_data.qualifiers.using_fast_plain_lift);
+    try std.testing.expect(key_data.plain_ntt_tables == null);
+    try std.testing.expectEqual(@as(u64, 0), key_data.params.plain_modulus.value);
+    try std.testing.expectEqual(@as(u64, 1 << 63), key_data.plain_upper_half_threshold);
+    try std.testing.expectEqual(@as(usize, 0), key_data.coeff_div_plain_modulus.len);
+    try std.testing.expectEqual(@as(usize, 3), key_data.plain_upper_half_increment.len);
+    for (key_data.plain_upper_half_increment, 0..) |increment, i| {
+        const q = key_data.params.coeff_modulus[i].value;
+        const reduced = mod_arith.barrettReduce64(@as(u64, 1) << 63, q);
+        try std.testing.expectEqual(mod_arith.multiplyMod(reduced, q - 2, q), increment);
+    }
+
+    // upper_half_threshold = (prod(q) + 1) / 2, one limb per product limb.
+    const limbs = key_data.total_coeff_modulus.len;
+    try std.testing.expectEqual(@as(usize, limbs), key_data.upper_half_threshold.len);
+    var threshold: u128 = 0;
+    var q_prod: u128 = 0;
+    for (0..limbs) |i| {
+        threshold |= @as(u128, key_data.upper_half_threshold[i]) << @intCast(64 * i);
+        q_prod |= @as(u128, key_data.total_coeff_modulus[i]) << @intCast(64 * i);
+    }
+    try std.testing.expectEqual(q_prod / 2 + 1, threshold);
+
+    // The first data level drops the special (last) prime.
+    try std.testing.expectEqual(@as(usize, 2), ctx.firstContextData().params.coeff_modulus.len);
+}
+
+test "CKKS parameters reject a nonzero plain modulus" {
+    const allocator = std.testing.allocator;
+    var parms = try params.EncryptionParameters.init(allocator, .ckks);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(4096);
+    const mods = try modulus.CoeffModulus.create(allocator, 4096, &.{ 40, 30, 30 });
+    defer allocator.free(mods);
+    try parms.setCoeffModulus(mods);
+    // The parameter guard rejects a plain modulus for CKKS outright.
+    try std.testing.expectError(error.InvalidArgument, parms.setPlainModulus(65537));
 }
 
 test "BGV using_fast_plain_lift requires every q_i > t" {

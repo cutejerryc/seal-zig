@@ -56,6 +56,8 @@ pub const RnsTool = struct {
     inv_q_last_mod_q: []mod_arith.Operand,
     inv_q_last_mod_t: u64,
     q_last_mod_t: u64,
+    /// The last coefficient modulus (the one dropped by modulus switching).
+    q_last: u64,
     /// `(prod(q) / q_i) mod t`, used by the exact q -> t conversion.
     q_to_t_prod_mod_t: []u64,
     /// `prod(q) mod t`, used by the exact q -> t conversion.
@@ -384,8 +386,82 @@ pub const RnsTool = struct {
             .inv_q_last_mod_q = inv_q_last_mod_q,
             .inv_q_last_mod_t = inv_q_last_mod_t,
             .q_last_mod_t = q_last_mod_t,
+            .q_last = base_q.at(q_size - 1),
             .q_to_t_prod_mod_t = q_to_t_prod_mod_t,
             .q_mod_t = q_mod_t,
+        };
+    }
+
+    /// CKKS construction (`plain_modulus == 0`): only `base_q`, the last
+    /// prime, and its inverses are needed (rescaling, key-switch mod-down,
+    /// CRT composition). SEAL still builds the BEHZ bases in this case but
+    /// never touches them; skipping them here is a documented, behaviorally
+    /// invisible divergence.
+    pub fn initCkks(
+        allocator: std.mem.Allocator,
+        poly_degree: usize,
+        coeff_modulus: []const u64,
+    ) errors.Error!RnsTool {
+        if (!std.math.isPowerOfTwo(poly_degree) or
+            poly_degree < limits.min_poly_modulus_degree or
+            poly_degree > limits.max_poly_modulus_degree)
+        {
+            return error.InvalidArgument;
+        }
+        if (coeff_modulus.len == 0 or coeff_modulus.len > limits.max_coeff_mod_count) {
+            return error.InvalidArgument;
+        }
+
+        var base_q = try rns.RnsBase.init(allocator, coeff_modulus);
+        errdefer base_q.deinit();
+
+        const q_size = base_q.size();
+        const q_last = base_q.at(q_size - 1);
+        const inv_q_last_mod_q = try allocator.alloc(mod_arith.Operand, q_size - 1);
+        errdefer allocator.free(inv_q_last_mod_q);
+        for (0..q_size - 1) |i| {
+            const q = base_q.at(i);
+            const value = try invertValue(q_last % q, q);
+            inv_q_last_mod_q[i] = mod_arith.precomputeOperand(value, q);
+        }
+
+        return .{
+            .allocator = allocator,
+            .poly_degree = poly_degree,
+            .plain_modulus = 0,
+            .base_q = base_q,
+            .base_B = rns.RnsBase.empty(allocator),
+            .base_Bsk = rns.RnsBase.empty(allocator),
+            .base_Bsk_m_tilde = rns.RnsBase.empty(allocator),
+            .base_t_gamma = rns.RnsBase.empty(allocator),
+            .base_q_m_sk = rns.RnsBase.empty(allocator),
+            .base_Bsk_ntt_tables = &.{},
+            .conv_q_to_Bsk_m_tilde = rns.BaseConverter.empty(allocator),
+            .conv_q_to_Bsk_mont = rns.BaseConverter.empty(allocator),
+            .conv_q_to_Bsk = rns.BaseConverter.empty(allocator),
+            .conv_B_to_q_m_sk = rns.BaseConverter.empty(allocator),
+            .conv_q_to_Bsk_floor = rns.BaseConverter.empty(allocator),
+            .conv_B_to_q_m_sk_unit = rns.BaseConverter.empty(allocator),
+            .conv_q_to_t_gamma = rns.BaseConverter.empty(allocator),
+            .m_tilde = 0,
+            .m_sk = 0,
+            .gamma = 0,
+            .inv_m_tilde_mod_Bsk = &.{},
+            .neg_inv_prod_q_mod_m_tilde = .{ .operand = 0, .quotient = 0 },
+            .prod_q_inv_m_tilde_mod_Bsk = &.{},
+            .m_tilde_row_neg_inv_prod_q = &.{},
+            .inv_prod_q_mod_Bsk = &.{},
+            .inv_prod_B_mod_m_sk = .{ .operand = 0, .quotient = 0 },
+            .prod_B_mod_q = &.{},
+            .intt_scalar_q = &.{},
+            .intt_scalar_Bsk = &.{},
+            .inv_gamma_mod_t = 0,
+            .inv_q_last_mod_q = inv_q_last_mod_q,
+            .inv_q_last_mod_t = 0,
+            .q_last_mod_t = 0,
+            .q_last = q_last,
+            .q_to_t_prod_mod_t = &.{},
+            .q_mod_t = 0,
         };
     }
 
@@ -644,6 +720,72 @@ pub const RnsTool = struct {
         }
     }
 
+    /// SEAL `divide_and_round_q_last_ntt`: CKKS/BFV-in-NTT modulus switch from
+    /// q to q without its last prime, rounding half up. `input` and `output`
+    /// are in NTT form.
+    pub fn divideAndRoundQLastNtt(
+        self: *const RnsTool,
+        input: views.RnsView,
+        ntt_tables: []const ntt.NttTables,
+        output: views.RnsView,
+    ) errors.Error!void {
+        const q_size = self.base_q.size();
+        if (q_size < 2 or
+            input.degree != self.poly_degree or
+            output.degree != self.poly_degree or
+            input.base_size != q_size or
+            output.base_size != q_size - 1 or
+            ntt_tables.len != q_size)
+        {
+            return error.InvalidArgument;
+        }
+
+        const degree = self.poly_degree;
+        const q_last = self.q_last;
+        const half = q_last >> 1;
+
+        const last = try self.allocator.alloc(u64, degree);
+        defer self.allocator.free(last);
+        @memcpy(last, input.constPoly(q_size - 1));
+        ntt.inverse(&ntt_tables[q_size - 1], last);
+        for (last) |*value| {
+            value.* = subIfGe(value.* + half, q_last);
+        }
+
+        const temp = try self.allocator.alloc(u64, degree);
+        defer self.allocator.free(temp);
+
+        for (0..q_size - 1) |i| {
+            const q = self.base_q.at(i);
+            const neg_half_mod = q - mod_arith.barrettReduce64(half, q);
+            const in_i = input.constPoly(i);
+            const out_i = output.poly(i);
+
+            if (q_last > 3 * q) {
+                for (0..degree) |j| {
+                    temp[j] = mod_arith.barrettReduce64(last[j], q) + neg_half_mod;
+                }
+            } else {
+                // last[j] < q_last <= 3q, so the sum stays below 4q.
+                for (0..degree) |j| {
+                    temp[j] = last[j] + neg_half_mod;
+                }
+            }
+            // SEAL keeps these lazily in [0, 4q) through its lazy NTT. The
+            // residues modulo q are identical either way, so a plain reduce +
+            // reduced forward transform produces the same output.
+            for (temp) |*value| value.* %= q;
+            ntt.forward(&ntt_tables[i], temp);
+
+            const inv_q_last = self.inv_q_last_mod_q[i].operand;
+            const q_lazy = q << 2;
+            for (0..degree) |j| {
+                const value = (in_i[j] + q_lazy - temp[j]) % q;
+                out_i[j] = mod_arith.multiplyMod(value, inv_q_last, q);
+            }
+        }
+    }
+
     /// SEAL `mod_t_and_divide_q_last_ntt`: BGV modulus switch from q to q
     /// without its last prime. Both `input` and `output` are in NTT form and
     /// the correction factor is left to the caller.
@@ -666,6 +808,7 @@ pub const RnsTool = struct {
 
         const degree = self.poly_degree;
         const t = self.plain_modulus;
+        if (t < 2) return error.InvalidArgument;
         const q_last = self.base_q.at(q_size - 1);
 
         const c_last = try self.allocator.alloc(u64, degree);
@@ -710,7 +853,7 @@ pub const RnsTool = struct {
     /// arbitrary `x mod t`.
     pub fn decryptModt(self: *const RnsTool, phase: views.RnsView, output: views.PolyView) errors.Error!void {
         const q_size = self.base_q.size();
-        if (phase.base_size != q_size or
+        if (self.plain_modulus < 2 or phase.base_size != q_size or
             phase.degree != self.poly_degree or
             output.degree != self.poly_degree)
         {
@@ -870,6 +1013,72 @@ fn mulByU64InPlace(prod: []u64, used: usize, factor: u64) usize {
         i += 1;
     }
     return i;
+}
+
+test "initCkks builds only the q-side data" {
+    const allocator = std.testing.allocator;
+    var tool = try RnsTool.initCkks(allocator, 2048, &.{ 12289, 40961 });
+    defer tool.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), tool.baseQ().size());
+    try std.testing.expectEqual(@as(u64, 40961), tool.q_last);
+    try std.testing.expectEqual(@as(u64, 0), tool.plain_modulus);
+    try std.testing.expectEqual(@as(usize, 1), tool.inv_q_last_mod_q.len);
+    try std.testing.expectEqual(@as(usize, 0), tool.baseBskNttTables().len);
+    try std.testing.expectEqual(@as(usize, 0), tool.baseB().size());
+}
+
+test "divideAndRoundQLastNtt matches big-int reference" {
+    const allocator = std.testing.allocator;
+    const q0: u64 = 12289;
+    const q1: u64 = 40961;
+    const degree: usize = 1024;
+    var tool = try RnsTool.initCkks(allocator, degree, &.{ q0, q1 });
+    defer tool.deinit();
+
+    var tables: [2]ntt.NttTables = undefined;
+    tables[0] = try ntt.NttTables.init(allocator, q0, degree);
+    defer tables[0].deinit();
+    tables[1] = try ntt.NttTables.init(allocator, q1, degree);
+    defer tables[1].deinit();
+
+    // Choose coefficients so the CRT value stays far below q0*q1; the expected
+    // result is round(x / q1) mod q0.
+    const degree_usize = degree;
+    const input = try allocator.alloc(u64, 2 * degree_usize);
+    defer allocator.free(input);
+    const output = try allocator.alloc(u64, degree_usize);
+    defer allocator.free(output);
+
+    var seed: u64 = 0x0123456789abcdef;
+    for (0..degree_usize) |c| {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        const x: u64 = seed % 30_000_000;
+        input[c] = x % q0;
+        input[degree_usize + c] = x % q1;
+        @setEvalBranchQuota(10000);
+    }
+
+    // Transform to NTT form.
+    for (0..2) |i| {
+        ntt.forward(&tables[i], input[i * degree_usize ..][0..degree_usize]);
+    }
+
+    try tool.divideAndRoundQLastNtt(
+        try views.RnsView.init(input, degree_usize),
+        &tables,
+        try views.RnsView.initWithBase(output, degree_usize, 1),
+    );
+
+    // Verify via inverse NTT: round(x / q1) mod q0.
+    ntt.inverse(&tables[0], output[0..degree_usize]);
+    seed = 0x0123456789abcdef;
+    for (0..degree_usize) |c| {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        const x: u64 = seed % 30_000_000;
+        const expected = (x + q1 / 2) / q1 % q0;
+        try std.testing.expectEqual(expected, output[c]);
+    }
 }
 
 test "RNSTool constructs bases for BFV" {

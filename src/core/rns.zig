@@ -124,6 +124,85 @@ pub const RnsBase = struct {
         for (self.moduli) |q| if (q == modulus) return true;
         return false;
     }
+
+    /// A base with no moduli. Only useful as an inert placeholder (its
+    /// `deinit` is a no-op); CKKS builds an `RnsTool` without the BEHZ bases.
+    pub fn empty(allocator: std.mem.Allocator) RnsBase {
+        return .{
+            .allocator = allocator,
+            .moduli = &.{},
+            .base_prod = &.{},
+            .punctured_prods = &.{},
+            .inv_punctured_prod_mod = &.{},
+            .limb_count = 0,
+            .prod_limbs = 0,
+        };
+    }
+
+    /// SEAL `RNSBase::decompose`: reads the little-endian multi-precision
+    /// integer in `value[0..limb_count]` and overwrites `value[0..size]` with
+    /// its residue modulo each base element. Requires
+    /// `value.len >= max(size, limb_count)`; a single-element base is a no-op.
+    pub fn decompose(self: *const RnsBase, value: []u64) void {
+        std.debug.assert(value.len >= self.moduli.len);
+        std.debug.assert(value.len >= self.limb_count);
+        if (self.moduli.len <= 1) return;
+
+        var scratch: [64]u64 = undefined;
+        const limbs = self.limb_count;
+        std.debug.assert(limbs <= scratch.len);
+        @memcpy(scratch[0..limbs], value[0..limbs]);
+        for (self.moduli, 0..) |q, i| {
+            value[i] = moduloLimbs(scratch[0..limbs], q);
+        }
+    }
+
+    /// SEAL `RNSBase::compose_array` for a coefficient-major output: `input`
+    /// holds `count` integers in RNS form (`size` residues per integer,
+    /// modulus-major), `output` receives `count` little-endian multi-precision
+    /// integers of `limb_count` limbs each, reduced modulo `prod(q)`.
+    pub fn composeArray(self: *const RnsBase, input: []const u64, output: []u64, count: usize) void {
+        const base_size = self.moduli.len;
+        const limbs = self.limb_count;
+        std.debug.assert(input.len >= base_size * count);
+        std.debug.assert(output.len >= count * limbs);
+        std.debug.assert(limbs <= max_dim);
+        if (base_size == 0) return;
+        if (base_size == 1) {
+            for (0..count) |c| {
+                @memset(output[c * limbs ..][0..limbs], 0);
+                output[c * limbs] = input[c];
+            }
+            return;
+        }
+
+        var acc: [max_dim]u64 = undefined;
+        var term: [max_dim]u64 = undefined;
+        for (0..count) |c| {
+            @memset(acc[0..limbs], 0);
+            for (0..base_size) |j| {
+                const residue = input[j * count + c];
+                if (residue == 0) continue;
+                // term = (q / q_j) * (residue * (q / q_j)^-1 mod q_j); this is
+                // below prod(q), so it fits in `limbs` limbs.
+                const product = mod_arith.multiplyMod(residue, self.inv_punctured_prod_mod[j], self.moduli[j]);
+                @memset(term[0..limbs], 0);
+                var carry: u64 = 0;
+                for (0..limbs) |k| {
+                    const wide = @as(u128, self.punctured_prods[j * limbs + k]) * product + carry;
+                    term[k] = @truncate(wide);
+                    carry = @truncate(wide >> 64);
+                }
+                std.debug.assert(carry == 0);
+
+                _ = uint.addLimbs(acc[0..limbs], acc[0..limbs], term[0..limbs]);
+                if (uint.cmpLimbs(acc[0..limbs], self.base_prod[0..limbs]) >= 0) {
+                    _ = uint.subLimbs(acc[0..limbs], acc[0..limbs], self.base_prod[0..limbs]);
+                }
+            }
+            @memcpy(output[c * limbs ..][0..limbs], acc[0..limbs]);
+        }
+    }
 };
 
 fn mulProdByU64(prod: []u64, used: usize, factor: u64) usize {
@@ -177,6 +256,18 @@ pub const BaseConverter = struct {
     matrix: []u64,
     /// `a_i * (q/q_i)^-1 mod q_i`, with optional input scale `a_i`.
     scaled_inv: []u64,
+
+    /// A converter over two empty bases. Only useful as an inert placeholder
+    /// for `RnsTool` builds that skip the BEHZ machinery (CKKS).
+    pub fn empty(allocator: std.mem.Allocator) BaseConverter {
+        return .{
+            .allocator = allocator,
+            .ibase = RnsBase.empty(allocator),
+            .obase = RnsBase.empty(allocator),
+            .matrix = &.{},
+            .scaled_inv = &.{},
+        };
+    }
 
     pub fn init(allocator: std.mem.Allocator, ibase: RnsBase, obase: RnsBase) errors.Error!BaseConverter {
         return initScaled(allocator, ibase, obase, null, null);
@@ -417,4 +508,67 @@ test "fast conversion agrees with the u128 reference at N=2048" {
         try std.testing.expectEqual(@as(u64, @intCast(y % 65537)), out_data[c]);
         try std.testing.expectEqual(@as(u64, @intCast(y % 114689)), out_data[degree + c]);
     }
+}
+
+test "decompose matches residues and composeArray inverts it" {
+    const allocator = std.testing.allocator;
+    var base = try RnsBase.init(allocator, &.{ 12289, 40961, 65537 });
+    defer base.deinit();
+
+    const limbs = base.limb_count;
+    var value: [max_dim]u64 = @splat(0);
+    const x: u128 = 489_489_386_717;
+    value[0] = @truncate(x);
+    value[1] = @truncate(x >> 64);
+
+    // Keep the original integer: `decompose` overwrites `value` in place.
+    var original: [max_dim]u64 = @splat(0);
+    @memcpy(original[0..limbs], value[0..limbs]);
+
+    base.decompose(value[0..]);
+
+    const expected: [3]u64 = .{
+        @intCast(x % 12289),
+        @intCast(x % 40961),
+        @intCast(x % 65537),
+    };
+    try std.testing.expectEqualSlices(u64, &expected, value[0..3]);
+
+    const count = 5;
+    const input = try allocator.alloc(u64, 3 * count);
+    defer allocator.free(input);
+    const output = try allocator.alloc(u64, count * limbs);
+    defer allocator.free(output);
+    for (0..count) |c| {
+        for (0..3) |j| {
+            input[j * count + c] = if (c == 0) expected[j] else @mod(c * 977 + j * 61, base.at(j));
+        }
+    }
+    base.composeArray(input, output, count);
+    try std.testing.expectEqual(@as(usize, limbs), base.limb_count);
+    try std.testing.expectEqualSlices(u64, original[0..limbs], output[0..limbs]);
+    // Every other coefficient must rebuild its own integer.
+    for (1..count) |c| {
+        var rebuilt: u128 = 0;
+        for (0..limbs) |k| {
+            rebuilt |= @as(u128, output[c * limbs + k]) << @intCast(64 * k);
+        }
+        for (0..3) |j| {
+            try std.testing.expectEqual(
+                @as(u64, @intCast(rebuilt % base.at(j))),
+                input[j * count + c],
+            );
+        }
+    }
+}
+
+test "composeArray single-modulus base copies residues" {
+    const allocator = std.testing.allocator;
+    var base = try RnsBase.init(allocator, &.{65537});
+    defer base.deinit();
+
+    const input = [_]u64{ 1, 65536, 12345 };
+    var output: [3]u64 = undefined;
+    base.composeArray(&input, &output, 3);
+    try std.testing.expectEqualSlices(u64, &input, &output);
 }

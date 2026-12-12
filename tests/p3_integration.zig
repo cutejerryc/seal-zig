@@ -15,6 +15,78 @@ fn expectParmsIdNonZero(parms_id: [4]u64) !void {
     try std.testing.expect(nonzero);
 }
 
+test "P3 CKKS parameters match SEAL KAT bytes and parms_id" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksBasic(allocator, @embedFile("kat/p3_ckks_basic.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .ckks);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    // CKKS leaves the plain modulus unset.
+
+    try std.testing.expectEqualSlices(u64, &raw.parms_id, &parms.parmsId());
+
+    const buffer = try allocator.alloc(u8, parms.saveSize());
+    defer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try parms.save(&writer);
+    try std.testing.expectEqual(raw.params_bytes.len, writer.pos);
+    try std.testing.expectEqualSlices(u8, raw.params_bytes, buffer);
+}
+
+test "P3 CKKS context matches SEAL KAT chain ids" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksBasic(allocator, @embedFile("kat/p3_ckks_basic.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .ckks);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    try std.testing.expect(ctx.parametersSet());
+    try std.testing.expectEqualSlices(u64, &raw.key_parms_id, &ctx.keyParmsId());
+    try std.testing.expectEqualSlices(u64, &raw.first_parms_id, &ctx.firstParmsId());
+    try std.testing.expectEqualSlices(u64, &raw.key_parms_id, &ctx.keyParmsId());
+    // SEAL 4.7: first_parms_id != key_parms_id whenever the special prime
+    // exists, so key switching is available.
+    try std.testing.expect(!std.mem.eql(u64, &ctx.firstParmsId(), &ctx.keyParmsId()));
+}
+
+test "P3 CKKS encoder parameters match SEAL KAT bytes" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksEncoder(allocator, @embedFile("kat/p3_ckks_encoder.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .ckks);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+
+    try std.testing.expectEqualSlices(u64, &raw.parms_id, &parms.parmsId());
+
+    const buffer = try allocator.alloc(u8, parms.saveSize());
+    defer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try parms.save(&writer);
+    try std.testing.expectEqual(raw.params_bytes.len, writer.pos);
+    try std.testing.expectEqualSlices(u8, raw.params_bytes, buffer);
+}
+
 test "P3 CKKS basic KAT parses" {
     var raw = try p3.loadCkksBasic(std.testing.allocator, @embedFile("kat/p3_ckks_basic.json"));
     defer raw.deinit();

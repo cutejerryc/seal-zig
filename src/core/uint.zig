@@ -145,7 +145,7 @@ fn significantBits(a: []const u64) usize {
     return 0;
 }
 
-fn cmpLimbs(a: []const u64, b: []const u64) i2 {
+pub fn cmpLimbs(a: []const u64, b: []const u64) i2 {
     const n = @max(a.len, b.len);
     var i = n;
     while (i > 0) {
