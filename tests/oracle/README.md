@@ -7,7 +7,10 @@ This directory is test-only. It links Microsoft SEAL 4.7.3 and generates:
 - `tests/kat/p2_bgv_basic.json`: BGV encryption, evaluation, batching, and rotations;
 - `tests/kat/p2_bgv_modswitch.json`: BGV modulus switching, correction factors, and balanced addition;
 - `tests/kat/p2_batch_bfv.json`: unsigned and signed `BatchEncoder` vectors;
-- `tests/kat/p2_galois_bfv.json`: BFV Galois keys, `apply_galois`, and rotations.
+- `tests/kat/p2_galois_bfv.json`: BFV Galois keys, `apply_galois`, and rotations;
+- `tests/kat/p3_ckks_basic.json`: CKKS encryption, evaluation, rescaling, and modulus switching;
+- `tests/kat/p3_ckks_encoder.json`: CKKS encoder internals, encode/decode vectors, and plaintext mod switch;
+- `tests/kat/p3_ckks_rotation.json`: CKKS Galois keys, `rotate_vector`, `complex_conjugate`, and post-rescale rotations.
 
 None of the executables is part of the `seal-zig` library.
 
@@ -67,6 +70,41 @@ serialization round-trip, and throws instead of writing an inconsistent KAT.
 Signed values are stored as 64-bit two's-complement `0x` strings. All other
 integers are `0x` strings and all byte blobs are lower-case hex.
 
+## P3 vectors
+
+`p3_oracle.cpp` writes all three P3 (CKKS) files into the directory given as
+its argument, using the same fixed Blake2xb seed and tc128 security as the
+other oracles. Every scenario self-checks decodings, slot round-trips, and
+serialization round-trips before writing.
+
+- `p3_ckks_basic`: CKKS, `N = 8192`, `CoeffModulus::Create(8192, {60, 40, 40, 60})`
+  (200 bits, tc128), `scale = 2^40`. Secret-key encryption of a vector encode,
+  `add`, `multiply` (size 3, `scale^2`), `square`, `relinearize`,
+  `rescale_to_next` (level 2, `scale/q2`), and `mod_switch_to_next` (drop).
+  `encode(int64)` and `encode(double)` scalar plaintexts are pinned byte for
+  byte; vector decodings are stored as exact f64 bit patterns and compared
+  within documented tolerances by the Zig tests.
+- `p3_ckks_encoder`: CKKS, `N = 4096`, `{40, 30, 30}` (100 bits at the key
+  level; the first ciphertext level drops the last 30-bit special prime and
+  has 70 bits), `scale = 2^30`. Records the encoder internals (`root_powers`,
+  `inv_root_powers`, `matrix_reps_index_map`; index 0 written as `(0, 0)`),
+  complex/padded/negative/large-scalar/int64 encodes, and a small-scale
+  (`2^20`) plaintext `mod_switch_to_next` (coefficients must stay below the
+  remaining prime for the slots to survive).
+- `p3_ckks_rotation`: CKKS, same parameters as basic. Galois keys for steps
+  `{1, -1, 0}` (step 0 is the conjugation element `2N-1`). First-level
+  `rotate_vector(±1)` and `complex_conjugate`, then `multiply` + `relinearize`
+  + `rescale_to_next` and rotation/conjugation at level 2 (key switching at a
+  non-first level). Rescaling a *fresh* ciphertext is legal but numerically
+  useless (scale/q_last ~ 1 while the invariant noise stays large), so the
+  scenario enters level 2 the way example 5 does.
+
+f64 values (scales, slot values, root tables) are stored as the `0x` bit
+patterns of their IEEE-754 doubles, two fields per complex slot (`_re`, `_im`)
+or as flat `(re, im)` pairs for the root tables. The oracle recomputes the
+encoder internals exactly as `CKKSEncoder`'s constructor does, via the public
+`seal::util::ComplexRoots` and `seal::util::reverse_bits`.
+
 ## Build (Windows, MinGW)
 
 The SEAL source path should be ASCII-only on Windows; MinGW make does not
@@ -80,6 +118,7 @@ cmake --build tests/oracle/build
 ./tests/oracle/build/seal_oracle.exe bfv-scenario tests/kat/bfv_p1.json
 ./tests/oracle/build/rnstool_oracle.exe > tests/kat/rnstool_p1.json
 ./tests/oracle/build/p2_oracle.exe tests/kat
+./tests/oracle/build/p3_oracle.exe tests/kat
 ```
 
 The P2 oracle can also be built directly against an existing static SEAL

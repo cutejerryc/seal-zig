@@ -2,3 +2,4 @@ zig-out/
 .zig-cache/
 build/
 tests/oracle/build/
+tests/oracle/*.exe

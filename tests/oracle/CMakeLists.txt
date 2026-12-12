@@ -29,8 +29,13 @@ add_executable(p2_oracle p2_oracle.cpp)
 target_include_directories(p2_oracle PRIVATE ${SEAL_ROOT}/native/src)
 target_link_libraries(p2_oracle PRIVATE seal)
 
+add_executable(p3_oracle p3_oracle.cpp)
+target_include_directories(p3_oracle PRIVATE ${SEAL_ROOT}/native/src)
+target_link_libraries(p3_oracle PRIVATE seal)
+
 if(WIN32)
     target_link_libraries(seal_oracle PRIVATE bcrypt)
     target_link_libraries(rnstool_oracle PRIVATE bcrypt)
     target_link_libraries(p2_oracle PRIVATE bcrypt)
+    target_link_libraries(p3_oracle PRIVATE bcrypt)
 endif()
