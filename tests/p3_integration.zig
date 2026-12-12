@@ -114,6 +114,244 @@ test "P3 CKKS FFT root tables match SEAL KAT within 2 ulp" {
     }
 }
 
+fn saveBytes(allocator: std.mem.Allocator, plain: *const seal.plaintext.Plaintext) ![]u8 {
+    const buffer = try allocator.alloc(u8, plain.saveSize());
+    errdefer allocator.free(buffer);
+    var writer = seal.serialization.Writer.init(buffer);
+    try plain.save(&writer);
+    std.debug.assert(writer.pos == buffer.len);
+    return buffer;
+}
+
+const CkksFixture = struct {
+    allocator: std.mem.Allocator,
+    parms: seal.params.EncryptionParameters,
+    ctx: seal.context.SealContext,
+    encoder: seal.ckksencoder.CkksEncoder,
+
+    /// The context and encoder are heap-stable: the encoder borrows the
+    /// context, so the whole fixture is boxed.
+    fn create(allocator: std.mem.Allocator, raw: *p3.RawCkksBasic) !*CkksFixture {
+        const fixture = try allocator.create(CkksFixture);
+        errdefer allocator.destroy(fixture);
+
+        fixture.allocator = allocator;
+        fixture.parms = try seal.params.EncryptionParameters.init(allocator, .ckks);
+        errdefer fixture.parms.deinit();
+        try fixture.parms.setPolyModulusDegree(raw.poly_modulus_degree);
+        const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+        defer allocator.free(mods);
+        for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+        try fixture.parms.setCoeffModulus(mods);
+
+        fixture.ctx = try seal.context.SealContext.init(allocator, &fixture.parms, true, .tc128);
+        errdefer fixture.ctx.deinit();
+        fixture.encoder = try seal.ckksencoder.CkksEncoder.init(allocator, &fixture.ctx);
+        errdefer fixture.encoder.deinit();
+
+        return fixture;
+    }
+
+    fn destroy(self: *CkksFixture) void {
+        const allocator = self.allocator;
+        self.encoder.deinit();
+        self.ctx.deinit();
+        self.parms.deinit();
+        allocator.destroy(self);
+    }
+};
+
+test "P3 CKKS encoder reproduces SEAL int64 and scalar encodes byte for byte" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksBasic(allocator, @embedFile("kat/p3_ckks_basic.json"));
+    defer raw.deinit();
+
+    const fixture = try CkksFixture.create(allocator, &raw);
+    defer fixture.destroy();
+    const encoder = &fixture.encoder;
+    try std.testing.expectEqual(@as(usize, 4096), encoder.slotCount());
+
+    var plain_int64 = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_int64.deinit();
+    try encoder.encodeInt64(5, raw.first_parms_id, &plain_int64);
+    try std.testing.expect(plain_int64.isNttForm());
+    {
+        const bytes = try saveBytes(allocator, &plain_int64);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, raw.plaintext_int64, bytes);
+    }
+
+    var plain_scalar = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_scalar.deinit();
+    try encoder.encodeScalar(-2.5, raw.first_parms_id, raw.scale, &plain_scalar);
+    try std.testing.expect(plain_scalar.isNttForm());
+    try std.testing.expectEqual(raw.scale, plain_scalar.scale);
+    {
+        const bytes = try saveBytes(allocator, &plain_scalar);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, raw.plaintext_scalar, bytes);
+    }
+}
+
+test "P3 CKKS encoder decodes SEAL plaintexts within tolerance" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksBasic(allocator, @embedFile("kat/p3_ckks_basic.json"));
+    defer raw.deinit();
+
+    const fixture = try CkksFixture.create(allocator, &raw);
+    defer fixture.destroy();
+    const encoder = &fixture.encoder;
+
+    var plain = try seal.plaintext.Plaintext.load(allocator, &fixture.ctx, raw.decrypted);
+    defer plain.deinit();
+
+    const slots = try allocator.alloc(seal.core.ckks_fft.Complex, encoder.slotCount());
+    defer allocator.free(slots);
+    try encoder.decode(&plain, slots);
+
+    for (raw.vector_values_re, 0..) |expected, i| {
+        try std.testing.expectApproxEqAbs(expected, slots[i].re, 1e-4);
+        try std.testing.expectApproxEqAbs(raw.vector_values_im[i], slots[i].im, 1e-4);
+    }
+    // The remaining slots are zero.
+    for (raw.vector_values_re.len..slots.len) |i| {
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), slots[i].re, 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), slots[i].im, 1e-4);
+    }
+}
+
+test "P3 CKKS encoder vector encode matches SEAL plaintext bytes" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksBasic(allocator, @embedFile("kat/p3_ckks_basic.json"));
+    defer raw.deinit();
+
+    const fixture = try CkksFixture.create(allocator, &raw);
+    defer fixture.destroy();
+    const encoder = &fixture.encoder;
+
+    const values = try allocator.alloc(seal.core.ckks_fft.Complex, raw.vector_values_re.len);
+    defer allocator.free(values);
+    for (values, 0..) |*value, i| {
+        value.* = .{ .re = raw.vector_values_re[i], .im = raw.vector_values_im[i] };
+    }
+
+    var plain = try seal.plaintext.Plaintext.init(allocator);
+    defer plain.deinit();
+    try encoder.encodeVector(values, raw.first_parms_id, raw.scale, &plain);
+    try std.testing.expectEqual(raw.scale, plain.scale);
+
+    const bytes = try saveBytes(allocator, &plain);
+    defer allocator.free(bytes);
+    try std.testing.expectEqualSlices(u8, raw.plaintext_vector, bytes);
+}
+
+test "P3 CKKS encoder KAT from the encoder scenario" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksEncoder(allocator, @embedFile("kat/p3_ckks_encoder.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .ckks);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+    var encoder = try seal.ckksencoder.CkksEncoder.init(allocator, &ctx);
+    defer encoder.deinit();
+    try std.testing.expectEqual(@as(usize, 2048), encoder.slotCount());
+
+    // The root tables and index map were already validated bit-close in the
+    // FFT KAT; here the encoded plaintexts are compared byte for byte.
+    var plain_complex = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_complex.deinit();
+    const values = try allocator.alloc(seal.core.ckks_fft.Complex, raw.complex_values_re.len);
+    defer allocator.free(values);
+    for (values, 0..) |*value, i| {
+        value.* = .{ .re = raw.complex_values_re[i], .im = raw.complex_values_im[i] };
+    }
+    try encoder.encodeVector(values, ctx.firstParmsId(), raw.scale, &plain_complex);
+    {
+        const bytes = try saveBytes(allocator, &plain_complex);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, raw.plaintext_complex, bytes);
+        // Decode our own encoding and compare against the C++ reference slots.
+        const decoded = try allocator.alloc(seal.core.ckks_fft.Complex, encoder.slotCount());
+        defer allocator.free(decoded);
+        try encoder.decode(&plain_complex, decoded);
+        for (0..raw.complex_values_re.len) |i| {
+            try std.testing.expectApproxEqAbs(raw.complex_decoded_re[i], decoded[i].re, 1e-9);
+            try std.testing.expectApproxEqAbs(raw.complex_decoded_im[i], decoded[i].im, 1e-9);
+        }
+    }
+
+    var plain_padded = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_padded.deinit();
+    // The oracle pads a different vector than complex_values.
+    const padded_values = [_]seal.core.ckks_fft.Complex{
+        .{ .re = 0.25, .im = 0.0 },
+        .{ .re = -1.0, .im = 2.0 },
+        .{ .re = 1.0, .im = 0.0 },
+    };
+    try encoder.encodeVector(&padded_values, ctx.firstParmsId(), raw.scale, &plain_padded);
+    {
+        const bytes = try saveBytes(allocator, &plain_padded);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, raw.plaintext_padded, bytes);
+    }
+
+    var plain_neg = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_neg.deinit();
+    try encoder.encodeScalar(-0.75, ctx.firstParmsId(), raw.scale, &plain_neg);
+    {
+        const bytes = try saveBytes(allocator, &plain_neg);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, raw.plaintext_neg_scalar, bytes);
+    }
+
+    var plain_big = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_big.deinit();
+    try encoder.encodeScalar(2e11, ctx.firstParmsId(), raw.scale, &plain_big);
+    {
+        const bytes = try saveBytes(allocator, &plain_big);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, raw.plaintext_big_scalar, bytes);
+    }
+
+    var plain_int64 = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_int64.deinit();
+    try encoder.encodeInt64(-123456789, ctx.firstParmsId(), &plain_int64);
+    try std.testing.expectEqual(@as(f64, 1.0), plain_int64.scale);
+    {
+        const bytes = try saveBytes(allocator, &plain_int64);
+        defer allocator.free(bytes);
+        try std.testing.expectEqualSlices(u8, raw.plaintext_int64, bytes);
+    }
+
+    // Decode the C++ plaintext and compare against the C++ decoded reference.
+    var loaded = try seal.plaintext.Plaintext.load(allocator, &ctx, raw.plaintext_complex);
+    defer loaded.deinit();
+    const slots = try allocator.alloc(seal.core.ckks_fft.Complex, encoder.slotCount());
+    defer allocator.free(slots);
+    try encoder.decode(&loaded, slots);
+    for (0..raw.complex_values_re.len) |i| {
+        try std.testing.expectApproxEqAbs(raw.complex_decoded_re[i], slots[i].re, 1e-9);
+        try std.testing.expectApproxEqAbs(raw.complex_decoded_im[i], slots[i].im, 1e-9);
+    }
+
+    // The mod-switched plaintext decodes to the same slots at the deeper level.
+    var loaded_modswitch = try seal.plaintext.Plaintext.load(allocator, &ctx, raw.plain_modswitch);
+    defer loaded_modswitch.deinit();
+    try encoder.decode(&loaded_modswitch, slots);
+    for (0..raw.complex_values_re.len) |i| {
+        try std.testing.expectApproxEqAbs(raw.plain_modswitch_decoded_re[i], slots[i].re, 1e-4);
+        try std.testing.expectApproxEqAbs(raw.plain_modswitch_decoded_im[i], slots[i].im, 1e-4);
+    }
+}
+
 test "P3 CKKS basic KAT parses" {
     var raw = try p3.loadCkksBasic(std.testing.allocator, @embedFile("kat/p3_ckks_basic.json"));
     defer raw.deinit();

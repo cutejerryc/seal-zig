@@ -13,6 +13,7 @@ pub const galois = @import("galois.zig");
 pub const params = @import("params.zig");
 pub const context = @import("context.zig");
 pub const plaintext = @import("plaintext.zig");
+pub const ckksencoder = @import("ckksencoder.zig");
 pub const batchencoder = @import("batchencoder.zig");
 pub const ciphertext = @import("ciphertext.zig");
 pub const keys = @import("keys.zig");
@@ -55,6 +56,7 @@ test {
     _ = @import("params.zig");
     _ = @import("context.zig");
     _ = @import("plaintext.zig");
+    _ = @import("ckksencoder.zig");
     _ = @import("batchencoder.zig");
     _ = @import("ciphertext.zig");
     _ = @import("keys.zig");
