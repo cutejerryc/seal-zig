@@ -431,10 +431,23 @@ pub fn computePhaseBgv(
     ct: *const ciphertext.Ciphertext,
     secret_key: *const keys.SecretKey,
 ) errors.Error![]u64 {
+    const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
+    if (level.params.scheme != .bgv) return error.InvalidArgument;
+    return computePhaseNtt(allocator, ctx, ct, secret_key);
+}
+
+/// SEAL `Decryptor::dot_product_ct_sk_array` for NTT-form ciphertexts
+/// (BGV and CKKS share this path); the caller checks the scheme.
+fn computePhaseNtt(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    secret_key: *const keys.SecretKey,
+) errors.Error![]u64 {
     const key_data = try validateSecretKey(ctx, secret_key);
     if (!ctx.parametersSet()) return error.InvalidArgument;
     const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
-    if (level.params.scheme != .bgv or !ct.is_ntt_form or ct.size < 2) {
+    if (level.params.scheme == .bfv or !ct.is_ntt_form or ct.size < 2) {
         return error.InvalidArgument;
     }
     const degree = level.params.poly_modulus_degree;
@@ -536,6 +549,28 @@ pub fn decryptBgv(
     var significant = degree;
     while (significant > 0 and plain.data[significant - 1] == 0) significant -= 1;
     try plain.resize(@max(significant, 1));
+    return plain;
+}
+
+/// CKKS decryption: the NTT-form phase is the plaintext; the scale is
+/// carried for the encoder's `decode`. No modulus reduction happens here.
+pub fn decryptCkks(
+    allocator: std.mem.Allocator,
+    ctx: *const context.SealContext,
+    ct: *const ciphertext.Ciphertext,
+    secret_key: *const keys.SecretKey,
+) errors.Error!plaintext.Plaintext {
+    const level = ctx.getContextData(ct.parms_id) orelse return error.InvalidArgument;
+    if (level.params.scheme != .ckks or !ct.is_ntt_form) return error.InvalidArgument;
+    const phase = try computePhaseNtt(allocator, ctx, ct, secret_key);
+    defer allocator.free(phase);
+
+    var plain = try plaintext.Plaintext.init(allocator);
+    errdefer plain.deinit();
+    try plain.resize(phase.len);
+    @memcpy(plain.data, phase);
+    plain.parms_id = ct.parms_id;
+    plain.scale = ct.scale;
     return plain;
 }
 

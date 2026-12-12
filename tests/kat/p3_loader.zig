@@ -40,8 +40,17 @@ pub const RawCkksBasic = struct {
     sum_decoded_re: []f64,
     sum_decoded_im: []f64,
     product: []u8,
+    product_decrypted: []u8,
+    product_decoded_re: []f64,
+    product_decoded_im: []f64,
     square: []u8,
+    square_decrypted: []u8,
+    square_decoded_re: []f64,
+    square_decoded_im: []f64,
     relin: []u8,
+    relin_decrypted: []u8,
+    relin_decoded_re: []f64,
+    relin_decoded_im: []f64,
     rescaled: []u8,
     rescaled_decrypted: []u8,
     rescaled_decoded_re: []f64,
@@ -73,8 +82,17 @@ pub const RawCkksBasic = struct {
         freeF64(a, &self.sum_decoded_re);
         freeF64(a, &self.sum_decoded_im);
         freeBytes(a, &self.product);
+        freeBytes(a, &self.product_decrypted);
+        freeF64(a, &self.product_decoded_re);
+        freeF64(a, &self.product_decoded_im);
         freeBytes(a, &self.square);
+        freeBytes(a, &self.square_decrypted);
+        freeF64(a, &self.square_decoded_re);
+        freeF64(a, &self.square_decoded_im);
         freeBytes(a, &self.relin);
+        freeBytes(a, &self.relin_decrypted);
+        freeF64(a, &self.relin_decoded_re);
+        freeF64(a, &self.relin_decoded_im);
         freeBytes(a, &self.rescaled);
         freeBytes(a, &self.rescaled_decrypted);
         freeF64(a, &self.rescaled_decoded_re);
@@ -247,8 +265,17 @@ pub fn loadCkksBasic(allocator: std.mem.Allocator, json_bytes: []const u8) !RawC
         .sum_decoded_re = &.{},
         .sum_decoded_im = &.{},
         .product = &.{},
+        .product_decrypted = &.{},
+        .product_decoded_re = &.{},
+        .product_decoded_im = &.{},
         .square = &.{},
+        .square_decrypted = &.{},
+        .square_decoded_re = &.{},
+        .square_decoded_im = &.{},
         .relin = &.{},
+        .relin_decrypted = &.{},
+        .relin_decoded_re = &.{},
+        .relin_decoded_im = &.{},
         .rescaled = &.{},
         .rescaled_decrypted = &.{},
         .rescaled_decoded_re = &.{},
@@ -288,8 +315,17 @@ pub fn loadCkksBasic(allocator: std.mem.Allocator, json_bytes: []const u8) !RawC
     result.sum_decoded_re = try f64ArrayField(allocator, obj, "sum_decoded_re");
     result.sum_decoded_im = try f64ArrayField(allocator, obj, "sum_decoded_im");
     result.product = try hexBytesField(allocator, obj, "product");
+    result.product_decrypted = try hexBytesField(allocator, obj, "product_decrypted");
+    result.product_decoded_re = try f64ArrayField(allocator, obj, "product_decoded_re");
+    result.product_decoded_im = try f64ArrayField(allocator, obj, "product_decoded_im");
     result.square = try hexBytesField(allocator, obj, "square");
+    result.square_decrypted = try hexBytesField(allocator, obj, "square_decrypted");
+    result.square_decoded_re = try f64ArrayField(allocator, obj, "square_decoded_re");
+    result.square_decoded_im = try f64ArrayField(allocator, obj, "square_decoded_im");
     result.relin = try hexBytesField(allocator, obj, "relin");
+    result.relin_decrypted = try hexBytesField(allocator, obj, "relin_decrypted");
+    result.relin_decoded_re = try f64ArrayField(allocator, obj, "relin_decoded_re");
+    result.relin_decoded_im = try f64ArrayField(allocator, obj, "relin_decoded_im");
     result.rescaled = try hexBytesField(allocator, obj, "rescaled");
     result.rescaled_decrypted = try hexBytesField(allocator, obj, "rescaled_decrypted");
     result.rescaled_decoded_re = try f64ArrayField(allocator, obj, "rescaled_decoded_re");

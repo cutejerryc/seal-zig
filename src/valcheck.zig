@@ -7,8 +7,10 @@
 
 const std = @import("std");
 const limits = @import("limits.zig");
+const common = @import("common.zig");
 const context = @import("context.zig");
 const ciphertext = @import("ciphertext.zig");
+const plaintext = @import("plaintext.zig");
 
 pub fn isMetadataValidForCiphertext(
     ct: *const ciphertext.Ciphertext,
@@ -21,7 +23,7 @@ pub fn isMetadataValidForCiphertext(
     if (level.chain_index > ctx.firstContextData().chain_index) return false;
 
     const params = level.params;
-    if (params.scheme != .bfv and params.scheme != .bgv) return false;
+    if (params.scheme != .bfv and params.scheme != .bgv and params.scheme != .ckks) return false;
     if (params.coeff_modulus.len != ct.coeff_modulus_size) return false;
     if (params.poly_modulus_degree != ct.poly_modulus_degree) return false;
 
@@ -31,13 +33,20 @@ pub fn isMetadataValidForCiphertext(
         return false;
     }
 
+    const scheme = ctx.firstContextData().params.scheme;
+    if (scheme == .ckks) {
+        // CKKS requires a positive normal scale and the neutral factor.
+        if (!common.isPositiveNormal(ct.scale)) return false;
+        if (ct.correction_factor != 1) return false;
+        return true;
+    }
+
     // BFV and BGV require scale == 1.0.
     if (ct.scale != 1.0) return false;
 
     // BFV keeps the neutral correction factor; BGV requires an invertible
     // factor below the plain modulus (SEAL checks primality of the plain
     // modulus, falling back to a coprimality test for composite moduli).
-    const scheme = ctx.firstContextData().params.scheme;
     const plain_modulus = ctx.firstContextData().params.plain_modulus;
     if (scheme == .bfv) {
         if (ct.correction_factor != 1) return false;
@@ -50,6 +59,33 @@ pub fn isMetadataValidForCiphertext(
         {
             return false;
         }
+    }
+
+    return true;
+}
+
+/// SEAL `is_metadata_valid_for(const Plaintext&, ...)`: NTT-form plaintexts
+/// must match a data level exactly; coefficient-form ones must fit within
+/// the degree; CKKS additionally requires a positive normal scale.
+pub fn isMetadataValidForPlaintext(
+    plain: *const plaintext.Plaintext,
+    ctx: *const context.SealContext,
+) bool {
+    if (!ctx.parametersSet()) return false;
+
+    if (plain.isNttForm()) {
+        const level = ctx.getContextData(plain.parms_id) orelse return false;
+        if (level.chain_index > ctx.firstContextData().chain_index) return false;
+        const cms = level.params.coeff_modulus.len;
+        const degree = level.params.poly_modulus_degree;
+        if (cms * degree != plain.coeff_count) return false;
+    } else {
+        const degree = ctx.firstContextData().params.poly_modulus_degree;
+        if (plain.coeff_count > degree) return false;
+    }
+
+    if (ctx.firstContextData().params.scheme == .ckks and !common.isPositiveNormal(plain.scale)) {
+        return false;
     }
 
     return true;

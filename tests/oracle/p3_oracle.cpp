@@ -427,6 +427,24 @@ namespace
         encoder.decode(decrypted_switched, decoded_switched);
         require_slots_close(decoded_switched, values, 1e-4, "mod-switched ciphertext");
 
+        Plaintext decrypted_product;
+        decryptor.decrypt(product, decrypted_product);
+        std::vector<std::complex<double>> decoded_product;
+        encoder.decode(decrypted_product, decoded_product);
+        require_slots_close(decoded_product, expected_product, 1e-3, "product");
+
+        Plaintext decrypted_square;
+        decryptor.decrypt(square, decrypted_square);
+        std::vector<std::complex<double>> decoded_square;
+        encoder.decode(decrypted_square, decoded_square);
+        require_slots_close(decoded_square, expected_product, 1e-3, "square");
+
+        Plaintext decrypted_relin;
+        decryptor.decrypt(relin, decrypted_relin);
+        std::vector<std::complex<double>> decoded_relin;
+        encoder.decode(decrypted_relin, decoded_relin);
+        require_slots_close(decoded_relin, expected_product, 1e-3, "relin");
+
         require_roundtrip(secret_key, context, "secret_key");
         require_roundtrip(public_key, context, "public_key");
         require_roundtrip(relin_keys, context, "relin_keys");
@@ -467,8 +485,17 @@ namespace
         write_field(out, "sum_decoded_re", hex_f64_array_re(decoded_add));
         write_field(out, "sum_decoded_im", hex_f64_array_im(decoded_add));
         write_field(out, "product", json_string(hex_saved(product)));
+        write_field(out, "product_decrypted", json_string(hex_saved(decrypted_product)));
+        write_field(out, "product_decoded_re", hex_f64_array_re(decoded_product));
+        write_field(out, "product_decoded_im", hex_f64_array_im(decoded_product));
         write_field(out, "square", json_string(hex_saved(square)));
+        write_field(out, "square_decrypted", json_string(hex_saved(decrypted_square)));
+        write_field(out, "square_decoded_re", hex_f64_array_re(decoded_square));
+        write_field(out, "square_decoded_im", hex_f64_array_im(decoded_square));
         write_field(out, "relin", json_string(hex_saved(relin)));
+        write_field(out, "relin_decrypted", json_string(hex_saved(decrypted_relin)));
+        write_field(out, "relin_decoded_re", hex_f64_array_re(decoded_relin));
+        write_field(out, "relin_decoded_im", hex_f64_array_im(decoded_relin));
         write_field(out, "rescaled", json_string(hex_saved(rescaled)));
         write_field(out, "rescaled_decrypted", json_string(hex_saved(decrypted_rescaled)));
         write_field(out, "rescaled_decoded_re", hex_f64_array_re(decoded_rescaled));

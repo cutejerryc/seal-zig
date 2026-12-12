@@ -61,21 +61,25 @@ pub const Encryptor = struct {
         return level;
     }
 
-    fn encryptZeroInternal(self: *Encryptor, is_asymmetric: bool) errors.Error!ciphertext.Ciphertext {
-        const first = self.ctx.firstContextData();
-        const scheme = first.params.scheme;
-        // BGV ciphertexts are always in NTT form; BFV encryption is not.
-        const is_ntt_form = scheme == .bgv;
-        if (scheme != .bfv and scheme != .bgv) return error.InvalidArgument;
+    fn encryptZeroInternal(
+        self: *Encryptor,
+        target_parms_id: context.ParmsId,
+        is_asymmetric: bool,
+    ) errors.Error!ciphertext.Ciphertext {
+        const level = self.ctx.getContextData(target_parms_id) orelse return error.InvalidArgument;
+        const scheme = level.params.scheme;
+        // BGV and CKKS ciphertexts are always in NTT form; BFV encryption is not.
+        const is_ntt_form = scheme == .bgv or scheme == .ckks;
+        if (scheme != .bfv and scheme != .bgv and scheme != .ckks) return error.InvalidArgument;
 
         if (!is_asymmetric) {
             const sk = self.secret_key orelse return error.InvalidState;
-            // Symmetric BGV encryption is generated directly at the first
-            // data level; no modulus switching is needed.
+            // Symmetric encryption is generated directly at the target level;
+            // no modulus switching is needed.
             return rlwe.encryptZeroSymmetric(
                 self.allocator,
                 self.ctx,
-                first.parms_id,
+                level.parms_id,
                 is_ntt_form,
                 sk,
                 self.nextSeed(),
@@ -84,11 +88,11 @@ pub const Encryptor = struct {
 
         const pk = self.public_key orelse return error.InvalidState;
         const key_data = self.ctx.keyContextData();
-        if (std.mem.eql(u64, &key_data.parms_id, &first.parms_id)) {
+        if (std.mem.eql(u64, &key_data.parms_id, &level.parms_id)) {
             return rlwe.encryptZeroAsymmetric(
                 self.allocator,
                 self.ctx,
-                first.parms_id,
+                level.parms_id,
                 is_ntt_form,
                 pk,
                 self.nextSeed(),
@@ -96,7 +100,7 @@ pub const Encryptor = struct {
         }
 
         // Asymmetric encryption is generated at the key level and switched
-        // down to the first data level.
+        // down to the target data level.
         var temp = try rlwe.encryptZeroAsymmetric(
             self.allocator,
             self.ctx,
@@ -109,20 +113,24 @@ pub const Encryptor = struct {
 
         var destination = try ciphertext.Ciphertext.init(self.allocator);
         errdefer destination.deinit();
-        try destination.resize(self.ctx, first.parms_id, 2);
-        const degree = first.params.poly_modulus_degree;
+        try destination.resize(self.ctx, level.parms_id, 2);
+        const degree = level.params.poly_modulus_degree;
         for (0..2) |k| {
-            if (scheme == .bgv) {
-                try key_data.rns_tool.modTAndDivideQLastNtt(
+            switch (scheme) {
+                .bgv => try key_data.rns_tool.modTAndDivideQLastNtt(
                     try views.RnsView.init(temp.poly(k), degree),
                     key_data.ntt_tables,
                     try views.RnsView.init(destination.poly(k), degree),
-                );
-            } else {
-                key_data.rns_tool.divideAndRoundQLast(
+                ),
+                .ckks => try key_data.rns_tool.divideAndRoundQLastNtt(
+                    try views.RnsView.init(temp.poly(k), degree),
+                    key_data.ntt_tables,
+                    try views.RnsView.init(destination.poly(k), degree),
+                ),
+                else => key_data.rns_tool.divideAndRoundQLast(
                     try views.RnsView.init(temp.poly(k), degree),
                     try views.RnsView.init(destination.poly(k), degree),
-                );
+                ),
             }
         }
         destination.is_ntt_form = is_ntt_form;
@@ -175,13 +183,52 @@ pub const Encryptor = struct {
         }
     }
 
+    /// CKKS encryption: the plaintext must already be NTT-form at a valid
+    /// data level; it is added into `c_0` and its scale becomes the
+    /// ciphertext scale (SEAL's `scheme_type::ckks` branch).
+    fn encryptCkks(
+        self: *Encryptor,
+        plain: *const plaintext.Plaintext,
+        is_asymmetric: bool,
+    ) errors.Error!ciphertext.Ciphertext {
+        if (!plain.isNttForm()) return error.InvalidArgument;
+        const level = self.ctx.getContextData(plain.parms_id) orelse return error.InvalidArgument;
+        const first = self.ctx.firstContextData();
+        if (level.chain_index > first.chain_index) return error.InvalidArgument;
+        if (level.params.coeff_modulus.len * level.params.poly_modulus_degree != plain.coeff_count) {
+            return error.InvalidArgument;
+        }
+
+        var ct = try self.encryptZeroInternal(plain.parms_id, is_asymmetric);
+        errdefer ct.deinit();
+
+        const degree = level.params.poly_modulus_degree;
+        const cms = level.params.coeff_modulus.len;
+        const c0 = ct.poly(0);
+        for (0..cms) |i| {
+            const q = level.params.coeff_modulus[i].value;
+            const ct_block = c0[i * degree ..][0..degree];
+            const plain_block = plain.data[i * degree ..][0..degree];
+            for (0..degree) |c| {
+                ct_block[c] = mod_arith.addMod(ct_block[c], plain_block[c], q);
+            }
+        }
+        ct.scale = plain.scale;
+        return ct;
+    }
+
     pub fn encrypt(
         self: *Encryptor,
         plain: *const plaintext.Plaintext,
     ) errors.Error!ciphertext.Ciphertext {
+        if (!self.ctx.parametersSet()) return error.InvalidArgument;
+        if (self.ctx.firstContextData().params.scheme == .ckks) {
+            if (self.public_key == null) return error.InvalidState;
+            return self.encryptCkks(plain, true);
+        }
         const level = try self.checkPlaintext(plain);
         if (self.public_key == null) return error.InvalidState;
-        var ct = try self.encryptZeroInternal(true);
+        var ct = try self.encryptZeroInternal(level.parms_id, true);
         errdefer ct.deinit();
         try self.addPlaintextForScheme(level, &ct, plain);
         return ct;
@@ -191,9 +238,14 @@ pub const Encryptor = struct {
         self: *Encryptor,
         plain: *const plaintext.Plaintext,
     ) errors.Error!ciphertext.Ciphertext {
+        if (!self.ctx.parametersSet()) return error.InvalidArgument;
+        if (self.ctx.firstContextData().params.scheme == .ckks) {
+            if (self.secret_key == null) return error.InvalidState;
+            return self.encryptCkks(plain, false);
+        }
         const level = try self.checkPlaintext(plain);
         if (self.secret_key == null) return error.InvalidState;
-        var ct = try self.encryptZeroInternal(false);
+        var ct = try self.encryptZeroInternal(level.parms_id, false);
         errdefer ct.deinit();
         try self.addPlaintextForScheme(level, &ct, plain);
         return ct;

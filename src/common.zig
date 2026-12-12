@@ -72,6 +72,26 @@ pub fn reverseBits(value: u64, bits: u6) u64 {
 }
 
 /// Returns the non-adjacent form of `value` as signed powers of two, with the
+/// SEAL `util/are_close<double>`: relative comparison with the machine
+/// epsilon; the scale factor is at least 1.
+pub fn areCloseF64(a: f64, b: f64) bool {
+    const scale_factor = @max(@max(@abs(a), @abs(b)), 1.0);
+    return @abs(a - b) < std.math.floatEps(f64) * scale_factor;
+}
+
+/// SEAL `is_positive_normal`: finite, non-zero, not subnormal, and positive.
+pub fn isPositiveNormal(value: f64) bool {
+    return std.math.isNormal(value) and value > 0;
+}
+
+/// SEAL `is_scale_within_bounds` for the CKKS bound (`total_coeff_modulus_bit_count`).
+/// BFV/BGV bounds use the plain-modulus bit count and stay in their schemes.
+pub fn isScaleWithinBoundsCkks(scale: f64, total_coeff_modulus_bit_count: usize) bool {
+    if (!isPositiveNormal(scale)) return false;
+    const log2_scale: i32 = @intFromFloat(@log2(scale));
+    return log2_scale < @as(i32, @intCast(total_coeff_modulus_bit_count));
+}
+
 /// zeros omitted: `naf(3) == [-1, 4]`, `naf(-3) == [1, -4]`, `naf(0) == []`.
 /// Mirrors SEAL `util/numth.h`; the magnitude is computed in unsigned
 /// arithmetic so `minInt(i32)` cannot overflow. Caller owns the slice.
@@ -168,4 +188,26 @@ test "naf returns signed non-adjacent form terms" {
         for (terms) |term| recovered += term;
         try std.testing.expectEqual(@as(i64, case[0]), recovered);
     }
+}
+
+test "f64 scale helpers mirror SEAL semantics" {
+    try std.testing.expect(areCloseF64(1.0, 1.0 + 1e-17));
+    try std.testing.expect(!areCloseF64(1.0, 1.1));
+    try std.testing.expect(areCloseF64(2.0, 2.0 * (1.0 + 1e-16)));
+    try std.testing.expect(areCloseF64(1e300, 1e300 * (1.0 + 1e-16)));
+
+    try std.testing.expect(isPositiveNormal(2.5));
+    try std.testing.expect(!isPositiveNormal(0.0));
+    try std.testing.expect(!isPositiveNormal(-2.5));
+    try std.testing.expect(!isPositiveNormal(std.math.inf(f64)));
+    try std.testing.expect(!isPositiveNormal(std.math.nan(f64)));
+    try std.testing.expect(!isPositiveNormal(std.math.floatMin(f64) / 2));
+
+    // 2^40 is within a 200-bit bound; 2^200 is not. Zero and negatives fail
+    // before the log2 cast.
+    try std.testing.expect(isScaleWithinBoundsCkks(1099511627776.0, 200));
+    try std.testing.expect(!isScaleWithinBoundsCkks(1.0e61, 200));
+    try std.testing.expect(!isScaleWithinBoundsCkks(0.0, 200));
+    try std.testing.expect(!isScaleWithinBoundsCkks(-1.0, 200));
+    try std.testing.expect(isScaleWithinBoundsCkks(1.0, 1));
 }

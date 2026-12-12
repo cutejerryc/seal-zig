@@ -213,24 +213,33 @@ pub const Ciphertext = struct {
         const cms: usize = @intCast(cms_u64);
         if (size < limits.min_ciphertext_size or degree == 0 or cms == 0) return error.InvalidArgument;
         if (correction_factor == 0) return error.InvalidArgument;
-        if (scale != 1.0) return error.InvalidArgument;
 
         const level = ctx.getContextData(id) orelse return error.InvalidArgument;
         if (level.params.poly_modulus_degree != degree or level.params.coeff_modulus.len != cms) {
             return error.InvalidArgument;
         }
 
-        // SEAL `is_metadata_valid_for`: BFV requires correction factor 1; BGV
-        // requires a non-zero factor below t and invertible modulo t.
+        // SEAL `is_metadata_valid_for`: CKKS carries arbitrary positive
+        // normal scales; BFV requires correction factor 1; BGV requires a
+        // non-zero factor below t and invertible modulo t.
         const scheme = ctx.firstContextData().params.scheme;
         const plain_modulus = ctx.firstContextData().params.plain_modulus.value;
         switch (scheme) {
+            .ckks => {
+                const common = @import("common.zig");
+                if (!common.isPositiveNormal(scale)) return error.InvalidArgument;
+                if (correction_factor != 1) return error.InvalidArgument;
+            },
             .bgv => {
+                if (scale != 1.0) return error.InvalidArgument;
                 if (correction_factor >= plain_modulus or gcd(correction_factor, plain_modulus) != 1) {
                     return error.InvalidArgument;
                 }
             },
-            else => if (correction_factor != 1) return error.InvalidArgument,
+            else => {
+                if (scale != 1.0) return error.InvalidArgument;
+                if (correction_factor != 1) return error.InvalidArgument;
+            },
         }
 
         const total = std.math.mul(usize, size, degree) catch return error.InvalidArgument;

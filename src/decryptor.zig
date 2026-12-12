@@ -37,6 +37,7 @@ pub const Decryptor = struct {
         const scheme = self.ctx.keyContextData().params.scheme;
         if (scheme == .bfv) return rlwe.decryptBfv(self.allocator, self.ctx, ct, self.secret_key);
         if (scheme == .bgv) return rlwe.decryptBgv(self.allocator, self.ctx, ct, self.secret_key);
+        if (scheme == .ckks) return rlwe.decryptCkks(self.allocator, self.ctx, ct, self.secret_key);
         return error.InvalidArgument;
     }
 
@@ -54,6 +55,8 @@ pub const Decryptor = struct {
         const degree = level.params.poly_modulus_degree;
         const cms = level.params.coeff_modulus.len;
         const scheme = self.ctx.keyContextData().params.scheme;
+        // CKKS has no invariant noise budget (SEAL throws "unsupported scheme").
+        if (scheme == .ckks) return error.InvalidArgument;
 
         const phase = switch (scheme) {
             .bfv => blk: {

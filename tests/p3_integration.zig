@@ -450,3 +450,134 @@ test "P3 loaders reject malformed input" {
     try std.testing.expectError(error.InvalidArgument, p3.loadCkksEncoder(allocator, "{}"));
     try std.testing.expectError(error.InvalidArgument, p3.loadCkksRotation(allocator, "{}"));
 }
+
+test "P3 CKKS secret key decrypts SEAL ciphertexts to exact bytes" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksBasic(allocator, @embedFile("kat/p3_ckks_basic.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .ckks);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var sk = try seal.keys.SecretKey.load(allocator, &ctx, raw.secret_key);
+    defer sk.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &ctx, &sk);
+
+    const cases = [_]struct { name: []const u8, bytes: []const u8 }{
+        .{ .name = "ciphertext", .bytes = raw.ciphertext },
+        .{ .name = "sum", .bytes = raw.sum },
+        .{ .name = "product", .bytes = raw.product },
+        .{ .name = "square", .bytes = raw.square },
+        .{ .name = "relin", .bytes = raw.relin },
+        .{ .name = "rescaled", .bytes = raw.rescaled },
+        .{ .name = "switched", .bytes = raw.switched },
+    };
+    const expected = [_][]const u8{
+        raw.decrypted,       raw.sum_decrypted,      raw.product_decrypted,  raw.square_decrypted,
+        raw.relin_decrypted, raw.rescaled_decrypted, raw.switched_decrypted,
+    };
+    for (cases, expected) |case, want| {
+        var ct = try seal.ciphertext.Ciphertext.load(allocator, &ctx, case.bytes);
+        defer ct.deinit();
+        try std.testing.expect(ct.is_ntt_form);
+        var plain = try dec.decrypt(&ct);
+        defer plain.deinit();
+        const bytes = try allocator.alloc(u8, plain.saveSize());
+        defer allocator.free(bytes);
+        var writer = seal.serialization.Writer.init(bytes);
+        try plain.save(&writer);
+        try std.testing.expectEqualSlices(u8, want, bytes);
+    }
+}
+
+test "P3 CKKS decryptor rejects non-NTT and reports no noise budget" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksBasic(allocator, @embedFile("kat/p3_ckks_basic.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .ckks);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var sk = try seal.keys.SecretKey.load(allocator, &ctx, raw.secret_key);
+    defer sk.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &ctx, &sk);
+
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &ctx, raw.ciphertext);
+    defer ct.deinit();
+    try std.testing.expectError(error.InvalidArgument, dec.invariantNoiseBudget(&ct));
+
+    ct.is_ntt_form = false;
+    try std.testing.expectError(error.InvalidArgument, dec.decrypt(&ct));
+}
+
+test "P3 CKKS valcheck scale and correction factor matrix" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksBasic(allocator, @embedFile("kat/p3_ckks_basic.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .ckks);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &ctx, raw.ciphertext);
+    defer ct.deinit();
+    try std.testing.expect(seal.valcheck.isMetadataValidForCiphertext(&ct, &ctx));
+    try std.testing.expect(seal.valcheck.isDataValidFor(&ct, &ctx));
+
+    // CKKS accepts non-unit positive normal scales but never cf != 1.
+    ct.scale = 1073741824.0;
+    try std.testing.expect(seal.valcheck.isMetadataValidForCiphertext(&ct, &ctx));
+    ct.scale = 0.0;
+    try std.testing.expect(!seal.valcheck.isMetadataValidForCiphertext(&ct, &ctx));
+    ct.scale = -2.0;
+    try std.testing.expect(!seal.valcheck.isMetadataValidForCiphertext(&ct, &ctx));
+    ct.scale = std.math.inf(f64);
+    try std.testing.expect(!seal.valcheck.isMetadataValidForCiphertext(&ct, &ctx));
+    ct.scale = std.math.nan(f64);
+    try std.testing.expect(!seal.valcheck.isMetadataValidForCiphertext(&ct, &ctx));
+    ct.scale = 2.0;
+    ct.correction_factor = 2;
+    try std.testing.expect(!seal.valcheck.isMetadataValidForCiphertext(&ct, &ctx));
+
+    // The loader enforces the same rules.
+    ct.scale = 0.0;
+    ct.correction_factor = 1;
+    {
+        const bytes = try allocator.alloc(u8, ct.saveSize());
+        defer allocator.free(bytes);
+        var writer = seal.serialization.Writer.init(bytes);
+        try ct.save(&writer);
+        try std.testing.expectError(
+            error.InvalidArgument,
+            seal.ciphertext.Ciphertext.load(allocator, &ctx, bytes),
+        );
+        ct.scale = 2.0;
+        ct.correction_factor = 2;
+        var writer2 = seal.serialization.Writer.init(bytes);
+        try ct.save(&writer2);
+        try std.testing.expectError(
+            error.InvalidArgument,
+            seal.ciphertext.Ciphertext.load(allocator, &ctx, bytes),
+        );
+    }
+}
