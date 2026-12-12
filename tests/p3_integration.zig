@@ -581,3 +581,294 @@ test "P3 CKKS valcheck scale and correction factor matrix" {
         );
     }
 }
+
+/// A heap-stable fixture with freshly generated CKKS keys for functional
+/// (non-KAT) round-trip tests. The keygen owns the secret key; the
+/// encryptor/decryptor borrow it.
+const CkksKeyFixture = struct {
+    allocator: std.mem.Allocator,
+    parms: seal.params.EncryptionParameters,
+    ctx: seal.context.SealContext,
+    keygen: seal.key_generator.KeyGenerator,
+    encoder: seal.ckksencoder.CkksEncoder,
+    encryptor: seal.encryptor.Encryptor,
+
+    fn create(allocator: std.mem.Allocator, degree: usize, bits: []const u8, seed: seal.random.Seed) !*CkksKeyFixture {
+        const Self = @This();
+        const fixture = try allocator.create(Self);
+        errdefer allocator.destroy(fixture);
+
+        fixture.allocator = allocator;
+        fixture.parms = try seal.params.EncryptionParameters.init(allocator, .ckks);
+        errdefer fixture.parms.deinit();
+        try fixture.parms.setPolyModulusDegree(degree);
+        const mods = try seal.modulus.CoeffModulus.create(allocator, degree, bits);
+        defer allocator.free(mods);
+        try fixture.parms.setCoeffModulus(mods);
+
+        fixture.ctx = try seal.context.SealContext.init(allocator, &fixture.parms, true, .tc128);
+        errdefer fixture.ctx.deinit();
+        fixture.keygen = try seal.key_generator.KeyGenerator.init(allocator, &fixture.ctx, seed);
+        errdefer fixture.keygen.deinit();
+        fixture.encoder = try seal.ckksencoder.CkksEncoder.init(allocator, &fixture.ctx);
+        errdefer fixture.encoder.deinit();
+        fixture.encryptor = seal.encryptor.Encryptor.init(allocator, &fixture.ctx, seed);
+        errdefer fixture.encryptor.deinit();
+        fixture.encryptor.setSecretKey(fixture.keygen.secretKey());
+        return fixture;
+    }
+
+    fn destroy(self: *CkksKeyFixture) void {
+        const allocator = self.allocator;
+        self.encryptor.deinit();
+        self.encoder.deinit();
+        self.keygen.deinit();
+        self.ctx.deinit();
+        self.parms.deinit();
+        allocator.destroy(self);
+    }
+
+    /// Encodes `values` at the first level with `scale`, then encrypts.
+    fn encryptValues(
+        self: *CkksKeyFixture,
+        values: []const seal.core.ckks_fft.Complex,
+        scale: f64,
+        destination: *seal.plaintext.Plaintext,
+    ) !seal.ciphertext.Ciphertext {
+        try self.encoder.encodeVector(values, self.ctx.firstParmsId(), scale, destination);
+        return self.encryptor.encryptSymmetric(destination);
+    }
+
+    /// Decrypts and decodes into `slots` (length = slot count).
+    fn decryptSlots(
+        self: *CkksKeyFixture,
+        ct: *const seal.ciphertext.Ciphertext,
+        slots: []seal.core.ckks_fft.Complex,
+    ) !void {
+        var dec = seal.decryptor.Decryptor.init(self.allocator, &self.ctx, self.keygen.secretKey());
+        defer dec.deinit();
+        var plain = try dec.decrypt(ct);
+        defer plain.deinit();
+        try self.encoder.decode(&plain, slots);
+    }
+};
+
+test "P3 CKKS evaluator add matches SEAL KAT bytes" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksBasic(allocator, @embedFile("kat/p3_ckks_basic.json"));
+    defer raw.deinit();
+
+    var parms = try seal.params.EncryptionParameters.init(allocator, .ckks);
+    defer parms.deinit();
+    try parms.setPolyModulusDegree(raw.poly_modulus_degree);
+    const mods = try allocator.alloc(seal.modulus.Modulus, raw.coeff_modulus.len);
+    defer allocator.free(mods);
+    for (raw.coeff_modulus, 0..) |value, i| mods[i] = try seal.modulus.Modulus.init(value);
+    try parms.setCoeffModulus(mods);
+    var ctx = try seal.context.SealContext.init(allocator, &parms, true, .tc128);
+    defer ctx.deinit();
+
+    var ct = try seal.ciphertext.Ciphertext.load(allocator, &ctx, raw.ciphertext);
+    defer ct.deinit();
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &ctx);
+
+    var sum = try evaluator.add(&ct, &ct);
+    defer sum.deinit();
+    {
+        const bytes = try allocator.alloc(u8, sum.saveSize());
+        defer allocator.free(bytes);
+        var writer = seal.serialization.Writer.init(bytes);
+        try sum.save(&writer);
+        try std.testing.expectEqualSlices(u8, raw.sum, bytes);
+    }
+
+    // Decrypting the doubled ciphertext doubles the slots.
+    var sk = try seal.keys.SecretKey.load(allocator, &ctx, raw.secret_key);
+    defer sk.deinit();
+    var dec = seal.decryptor.Decryptor.init(allocator, &ctx, &sk);
+    var plain = try dec.decrypt(&sum);
+    defer plain.deinit();
+    var encoder = try seal.ckksencoder.CkksEncoder.init(allocator, &ctx);
+    defer encoder.deinit();
+    const slots = try allocator.alloc(seal.core.ckks_fft.Complex, encoder.slotCount());
+    defer allocator.free(slots);
+    try encoder.decode(&plain, slots);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), slots[0].re, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.0), slots[1].re, 1e-4);
+}
+
+test "P3 CKKS evaluator arithmetic round trips with fresh keys" {
+    const allocator = std.testing.allocator;
+    var fx = try CkksKeyFixture.create(allocator, 4096, &.{ 40, 30, 30 }, .{ 9, 8, 7, 6, 5, 4, 3, 2 });
+    defer fx.destroy();
+
+    const scale = 1073741824.0; // 2^30
+    const values_a = [_]seal.core.ckks_fft.Complex{
+        .{ .re = 1.0, .im = 0.5 },  .{ .re = -2.0, .im = 0.25 },
+        .{ .re = 3.0, .im = -1.0 }, .{ .re = 0.5, .im = 1.5 },
+    };
+    const values_b = [_]seal.core.ckks_fft.Complex{
+        .{ .re = 0.25, .im = -0.5 }, .{ .re = 1.5, .im = 1.0 },
+        .{ .re = -0.5, .im = 2.0 },  .{ .re = 1.0, .im = -0.25 },
+    };
+
+    var plain_a = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_a.deinit();
+    var plain_b = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_b.deinit();
+    var ct_a = try fx.encryptValues(&values_a, scale, &plain_a);
+    defer ct_a.deinit();
+    var ct_b = try fx.encryptValues(&values_b, scale, &plain_b);
+    defer ct_b.deinit();
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    const slots = try allocator.alloc(seal.core.ckks_fft.Complex, fx.encoder.slotCount());
+    defer allocator.free(slots);
+
+    // add
+    {
+        var sum = try evaluator.add(&ct_a, &ct_b);
+        defer sum.deinit();
+        try fx.decryptSlots(&sum, slots);
+        for (0..values_a.len) |i| {
+            try std.testing.expectApproxEqAbs(values_a[i].re + values_b[i].re, slots[i].re, 1e-4);
+            try std.testing.expectApproxEqAbs(values_a[i].im + values_b[i].im, slots[i].im, 1e-4);
+        }
+    }
+
+    // sub
+    {
+        var diff = try evaluator.sub(&ct_a, &ct_b);
+        defer diff.deinit();
+        try fx.decryptSlots(&diff, slots);
+        for (0..values_a.len) |i| {
+            try std.testing.expectApproxEqAbs(values_a[i].re - values_b[i].re, slots[i].re, 1e-4);
+            try std.testing.expectApproxEqAbs(values_a[i].im - values_b[i].im, slots[i].im, 1e-4);
+        }
+    }
+
+    // negate
+    {
+        var neg = try evaluator.negate(&ct_a);
+        defer neg.deinit();
+        try fx.decryptSlots(&neg, slots);
+        for (0..values_a.len) |i| {
+            try std.testing.expectApproxEqAbs(-values_a[i].re, slots[i].re, 1e-4);
+            try std.testing.expectApproxEqAbs(-values_a[i].im, slots[i].im, 1e-4);
+        }
+    }
+
+    // addMany over three ciphertexts (a + b + a)
+    {
+        const three = [_]*const seal.ciphertext.Ciphertext{ &ct_a, &ct_b, &ct_a };
+        var total = try evaluator.addMany(&three);
+        defer total.deinit();
+        try fx.decryptSlots(&total, slots);
+        for (0..values_a.len) |i| {
+            try std.testing.expectApproxEqAbs(2 * values_a[i].re + values_b[i].re, slots[i].re, 1e-4);
+            try std.testing.expectApproxEqAbs(2 * values_a[i].im + values_b[i].im, slots[i].im, 1e-4);
+        }
+    }
+
+    // addPlain / subPlain
+    {
+        var ap = try evaluator.addPlain(&ct_a, &plain_b);
+        defer ap.deinit();
+        try fx.decryptSlots(&ap, slots);
+        for (0..values_a.len) |i| {
+            try std.testing.expectApproxEqAbs(values_a[i].re + values_b[i].re, slots[i].re, 1e-4);
+        }
+
+        var sp = try evaluator.subPlain(&ct_a, &plain_a);
+        defer sp.deinit();
+        try fx.decryptSlots(&sp, slots);
+        for (0..values_a.len) |i| {
+            try std.testing.expectApproxEqAbs(@as(f64, 0.0), slots[i].re, 1e-4);
+            try std.testing.expectApproxEqAbs(@as(f64, 0.0), slots[i].im, 1e-4);
+        }
+    }
+
+    // multiplyPlain by a scale-1.0 all-slots-ones plaintext keeps values and
+    // noise (a scale^2 plaintext would flood the message with noise until
+    // Task 8's rescale exists). A full-length vector encodes to the constant
+    // polynomial 1, so the rounding at scale 1.0 cannot destroy it.
+    {
+        var ones = try seal.plaintext.Plaintext.init(allocator);
+        defer ones.deinit();
+        const one_slots = try allocator.alloc(seal.core.ckks_fft.Complex, fx.encoder.slotCount());
+        defer allocator.free(one_slots);
+        @memset(one_slots, .{ .re = 1.0, .im = 0.0 });
+        try fx.encoder.encodeVector(one_slots, fx.ctx.firstParmsId(), 1.0, &ones);
+        var product = try evaluator.multiplyPlain(&ct_a, &ones);
+        defer product.deinit();
+        try std.testing.expectEqual(scale, product.scale);
+        try fx.decryptSlots(&product, slots);
+        for (0..values_a.len) |i| {
+            try std.testing.expectApproxEqAbs(values_a[i].re, slots[i].re, 1e-4);
+            try std.testing.expectApproxEqAbs(values_a[i].im, slots[i].im, 1e-4);
+        }
+    }
+
+    // SEAL rejects every coefficient-form CKKS plaintext in multiply_plain:
+    // the transform it would apply requires is_data_valid_for, which compares
+    // coefficients against the plain modulus (zero for CKKS), so any non-empty
+    // coefficient polynomial fails. An empty one would produce a transparent
+    // (all-zero) product, which the reference build rejects through
+    // SEAL_THROW_ON_TRANSPARENT_CIPHERTEXT.
+    {
+        var ones_coeff = try seal.plaintext.Plaintext.init(allocator);
+        defer ones_coeff.deinit();
+        const degree = fx.ctx.firstContextData().params.poly_modulus_degree;
+        try ones_coeff.resize(degree);
+        ones_coeff.data[0] = 1;
+        try std.testing.expectError(error.InvalidArgument, evaluator.multiplyPlain(&ct_a, &ones_coeff));
+
+        // A lifted (>= 2^63) coefficient is rejected the same way.
+        var lifted_coeff = try seal.plaintext.Plaintext.init(allocator);
+        defer lifted_coeff.deinit();
+        try lifted_coeff.resize(1);
+        lifted_coeff.data[0] = std.math.maxInt(u64);
+        try std.testing.expectError(error.InvalidArgument, evaluator.multiplyPlain(&ct_a, &lifted_coeff));
+
+        // The empty plaintext would multiply by zero: a transparent result.
+        var empty_coeff = try seal.plaintext.Plaintext.init(allocator);
+        defer empty_coeff.deinit();
+        try std.testing.expectError(error.InvalidState, evaluator.multiplyPlain(&ct_a, &empty_coeff));
+    }
+}
+
+test "P3 CKKS evaluator rejects scale and form mismatches" {
+    const allocator = std.testing.allocator;
+    var fx = try CkksKeyFixture.create(allocator, 4096, &.{ 40, 30, 30 }, .{ 11, 12, 13, 14, 15, 16, 17, 18 });
+    defer fx.destroy();
+
+    var plain_a = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_a.deinit();
+    var plain_b = try seal.plaintext.Plaintext.init(allocator);
+    defer plain_b.deinit();
+    const values = [_]seal.core.ckks_fft.Complex{.{ .re = 1.0, .im = 0.0 }};
+    var ct_a = try fx.encryptValues(&values, 1073741824.0, &plain_a);
+    defer ct_a.deinit();
+    var ct_b = try fx.encryptValues(&values, 1048576.0, &plain_b);
+    defer ct_b.deinit();
+
+    var evaluator = seal.evaluator.Evaluator.init(allocator, &fx.ctx);
+    try std.testing.expectError(error.InvalidArgument, evaluator.add(&ct_a, &ct_b));
+    try std.testing.expectError(error.InvalidArgument, evaluator.sub(&ct_a, &ct_b));
+
+    // A coefficient-form plaintext cannot be added.
+    var coeff_plain = try seal.plaintext.Plaintext.init(allocator);
+    defer coeff_plain.deinit();
+    try coeff_plain.resize(plain_b.coeff_count);
+    try std.testing.expectError(error.InvalidArgument, evaluator.addPlain(&ct_a, &coeff_plain));
+
+    // Wrong-level plaintext.
+    var deep = try seal.plaintext.Plaintext.init(allocator);
+    defer deep.deinit();
+    try fx.encoder.encodeVector(&values, fx.ctx.lastParmsId(), 1073741824.0, &deep);
+    try std.testing.expectError(error.InvalidArgument, evaluator.addPlain(&ct_a, &deep));
+
+    // A plaintext with a scale far from the ciphertext's.
+    try fx.encoder.encodeVector(&values, fx.ctx.firstParmsId(), 1048576.0, &plain_a);
+    try std.testing.expectError(error.InvalidArgument, evaluator.addPlain(&ct_a, &plain_a));
+}

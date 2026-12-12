@@ -857,6 +857,7 @@ namespace
         out << "}\n";
         close_output(out, output_path);
     }
+
 } // namespace
 
 int main(int argc, char *argv[])

@@ -101,6 +101,13 @@ pub const Ciphertext = struct {
         const cms = level.params.coeff_modulus.len;
         if (degree == 0 or cms == 0) return error.InvalidArgument;
 
+        try self.resizeWithShape(size, degree, cms);
+        self.parms_id = level.parms_id;
+    }
+
+    /// Resizes to `size` polynomials of `degree` x `cms` words, zero-filling
+    /// without touching the metadata.
+    pub fn resizeWithShape(self: *Ciphertext, size: usize, degree: usize, cms: usize) errors.Error!void {
         const total = std.math.mul(usize, size, degree) catch return error.InvalidArgument;
         const total_words = std.math.mul(usize, total, cms) catch return error.InvalidArgument;
 
@@ -114,7 +121,6 @@ pub const Ciphertext = struct {
             self.data = new_data;
         }
 
-        self.parms_id = level.parms_id;
         self.size = size;
         self.poly_modulus_degree = degree;
         self.coeff_modulus_size = cms;

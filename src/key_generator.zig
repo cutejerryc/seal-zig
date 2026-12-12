@@ -26,7 +26,8 @@ pub const KeyGenerator = struct {
     ) errors.Error!KeyGenerator {
         if (!ctx.parametersSet()) return error.InvalidArgument;
         const key_data = ctx.keyContextData();
-        if (key_data.params.scheme != .bfv and key_data.params.scheme != .bgv) {
+        // Secret-key generation (ternary sampling + NTT) is scheme-agnostic.
+        if (key_data.params.scheme == .none) {
             return error.InvalidArgument;
         }
         const degree = key_data.params.poly_modulus_degree;

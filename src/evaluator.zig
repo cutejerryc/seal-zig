@@ -11,6 +11,7 @@ const keys = @import("keys.zig");
 const common = @import("common.zig");
 const bfv = @import("schemes/bfv.zig");
 const bgv = @import("schemes/bgv.zig");
+const ckks = @import("schemes/ckks.zig");
 const ntt_form = @import("schemes/ntt_form.zig");
 const rlwe = @import("core/rlwe.zig");
 const mod_arith = @import("core/mod_arith.zig");
@@ -40,6 +41,7 @@ pub const Evaluator = struct {
         return switch (try self.scheme()) {
             .bfv => bfv.add(self.allocator, self.ctx, a, b),
             .bgv => bgv.add(self.allocator, self.ctx, a, b),
+            .ckks => ckks.add(self.allocator, self.ctx, a, b),
             else => error.InvalidArgument,
         };
     }
@@ -52,6 +54,7 @@ pub const Evaluator = struct {
         return switch (try self.scheme()) {
             .bfv => bfv.sub(self.allocator, self.ctx, a, b),
             .bgv => bgv.sub(self.allocator, self.ctx, a, b),
+            .ckks => ckks.sub(self.allocator, self.ctx, a, b),
             else => error.InvalidArgument,
         };
     }
@@ -63,6 +66,7 @@ pub const Evaluator = struct {
         return switch (try self.scheme()) {
             .bfv => bfv.negate(self.allocator, self.ctx, a),
             .bgv => bgv.negate(self.allocator, self.ctx, a),
+            .ckks => ckks.negate(self.allocator, self.ctx, a),
             else => error.InvalidArgument,
         };
     }
@@ -75,6 +79,7 @@ pub const Evaluator = struct {
         return switch (try self.scheme()) {
             .bfv => bfv.addMany(self.allocator, self.ctx, cts),
             .bgv => bgv.addMany(self.allocator, self.ctx, cts),
+            .ckks => ckks.addMany(self.allocator, self.ctx, cts),
             else => error.InvalidArgument,
         };
     }
@@ -122,6 +127,7 @@ pub const Evaluator = struct {
         return switch (try self.scheme()) {
             .bfv => bfv.addPlain(self.allocator, self.ctx, ct, plain),
             .bgv => bgv.addPlain(self.allocator, self.ctx, ct, plain),
+            .ckks => ckks.addPlain(self.allocator, self.ctx, ct, plain),
             else => error.InvalidArgument,
         };
     }
@@ -134,6 +140,7 @@ pub const Evaluator = struct {
         return switch (try self.scheme()) {
             .bfv => bfv.subPlain(self.allocator, self.ctx, ct, plain),
             .bgv => bgv.subPlain(self.allocator, self.ctx, ct, plain),
+            .ckks => ckks.subPlain(self.allocator, self.ctx, ct, plain),
             else => error.InvalidArgument,
         };
     }
@@ -146,6 +153,7 @@ pub const Evaluator = struct {
         return switch (try self.scheme()) {
             .bfv => bfv.multiplyPlain(self.allocator, self.ctx, ct, plain),
             .bgv => bgv.multiplyPlain(self.allocator, self.ctx, ct, plain),
+            .ckks => ckks.multiplyPlain(self.allocator, self.ctx, ct, plain),
             else => error.InvalidArgument,
         };
     }

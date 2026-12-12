@@ -22,6 +22,7 @@ pub const encryptor = @import("encryptor.zig");
 pub const decryptor = @import("decryptor.zig");
 pub const bfv = @import("schemes/bfv.zig");
 pub const bgv = @import("schemes/bgv.zig");
+pub const ckks = @import("schemes/ckks.zig");
 pub const evaluator = @import("evaluator.zig");
 pub const valcheck = @import("valcheck.zig");
 
@@ -65,6 +66,7 @@ test {
     _ = @import("decryptor.zig");
     _ = @import("schemes/bfv.zig");
     _ = @import("schemes/bgv.zig");
+    _ = @import("schemes/ckks.zig");
     _ = @import("schemes/ntt_form.zig");
     _ = @import("evaluator.zig");
     _ = @import("valcheck.zig");

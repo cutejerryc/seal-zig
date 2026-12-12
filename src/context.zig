@@ -15,7 +15,8 @@
 //! CKKS has no plain modulus: `using_batching` is always true (the CKKS
 //! encoder works over the slots), `using_fast_plain_lift` is always false,
 //! `plain_upper_half_threshold` is `2^63`,
-//! `plain_upper_half_increment[i] = (2^64 mod q_i) * (q_i - 2) mod q_i`, and
+//! `plain_upper_half_increment[i] = (-2^64 mod q_i)` (computed as
+//! `(2^63 mod q_i) * (q_i - 2) mod q_i`), and
 //! `upper_half_threshold` holds the multi-precision `(prod(q) + 1) / 2`.
 //!
 //! `using_batching` is true exactly when an NTT table for the plain modulus

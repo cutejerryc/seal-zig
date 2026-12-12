@@ -186,9 +186,9 @@ pub fn encryptZeroSymmetric(
     const key_data = try validateSecretKey(ctx, secret_key);
     const level = ctx.getContextData(parms_id) orelse return error.InvalidArgument;
     const scheme = level.params.scheme;
-    if (scheme != .bfv and scheme != .bgv) return error.InvalidArgument;
-    // BGV ciphertexts only exist in NTT form; SEAL encrypts directly in NTT.
-    if (scheme == .bgv and !is_ntt_form) return error.InvalidArgument;
+    if (scheme != .bfv and scheme != .bgv and scheme != .ckks) return error.InvalidArgument;
+    // BGV and CKKS ciphertexts only exist in NTT form.
+    if ((scheme == .bgv or scheme == .ckks) and !is_ntt_form) return error.InvalidArgument;
     const degree = level.params.poly_modulus_degree;
     const cms = level.params.coeff_modulus.len;
     const key_cms = key_data.params.coeff_modulus.len;
@@ -249,9 +249,9 @@ pub fn encryptZeroAsymmetric(
     const key_data = try validatePublicKey(ctx, public_key);
     const level = ctx.getContextData(parms_id) orelse return error.InvalidArgument;
     const scheme = level.params.scheme;
-    if (scheme != .bfv and scheme != .bgv) return error.InvalidArgument;
-    // BGV ciphertexts only exist in NTT form; SEAL encrypts directly in NTT.
-    if (scheme == .bgv and !is_ntt_form) return error.InvalidArgument;
+    if (scheme != .bfv and scheme != .bgv and scheme != .ckks) return error.InvalidArgument;
+    // BGV and CKKS ciphertexts only exist in NTT form.
+    if ((scheme == .bgv or scheme == .ckks) and !is_ntt_form) return error.InvalidArgument;
     const degree = level.params.poly_modulus_degree;
     const cms = level.params.coeff_modulus.len;
     const key_cms = key_data.params.coeff_modulus.len;
