@@ -87,6 +87,33 @@ test "P3 CKKS encoder parameters match SEAL KAT bytes" {
     try std.testing.expectEqualSlices(u8, raw.params_bytes, buffer);
 }
 
+test "P3 CKKS FFT root tables match SEAL KAT within 2 ulp" {
+    const allocator = std.testing.allocator;
+    var raw = try p3.loadCkksEncoder(allocator, @embedFile("kat/p3_ckks_encoder.json"));
+    defer raw.deinit();
+
+    const coeff_count = raw.poly_modulus_degree;
+    var complex_roots = try seal.core.ckks_fft.ComplexRoots.init(allocator, 2 * coeff_count);
+    defer complex_roots.deinit();
+
+    const forward = try seal.core.ckks_fft.rootPowers(allocator, &complex_roots, coeff_count);
+    defer allocator.free(forward);
+    const inverse = try seal.core.ckks_fft.invRootPowers(allocator, &complex_roots, coeff_count);
+    defer allocator.free(inverse);
+
+    // The KAT stores flat (re, im) f64 bit patterns; index 0 is (0, 0).
+    // Zig's std.math cos/sin may differ from the oracle's libm by 1 ulp on
+    // individual angles (recorded in the P3 plan); anything beyond a couple of
+    // ulps would indicate an ordering/conjugation bug instead.
+    const tolerance = 2.0 * std.math.floatEps(f64);
+    for (0..coeff_count) |i| {
+        try std.testing.expectApproxEqAbs(raw.root_powers[2 * i], forward[i].re, tolerance);
+        try std.testing.expectApproxEqAbs(raw.root_powers[2 * i + 1], forward[i].im, tolerance);
+        try std.testing.expectApproxEqAbs(raw.inv_root_powers[2 * i], inverse[i].re, tolerance);
+        try std.testing.expectApproxEqAbs(raw.inv_root_powers[2 * i + 1], inverse[i].im, tolerance);
+    }
+}
+
 test "P3 CKKS basic KAT parses" {
     var raw = try p3.loadCkksBasic(std.testing.allocator, @embedFile("kat/p3_ckks_basic.json"));
     defer raw.deinit();
